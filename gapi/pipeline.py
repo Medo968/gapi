@@ -1,0 +1,272 @@
+"""Grading pipeline (T8): dedup, batching, one retry, review, teacher override.
+
+Tier ladder (INTERPRETATION - section 3 only pins tier 3):
+    0  resolved without a model call: cache hit, deterministic zero, override
+    1  graded by the model on the first attempt
+    2  graded by the model on the retry attempt
+    3  still failing after one retry -> status="review"
+
+Identity safety: a cached or deduplicated Grade carries the submission_id that
+produced it. Every emitted grade goes through restamp(), so no submission ever
+receives another submission's id. Student ids never leave this module: only
+normalized answer text is handed to prompts.
+
+Teacher overrides are authoritative: they update every emitted grade sharing the
+key, refresh the cache, apply to later runs, and log who / when / why.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Callable, Sequence
+
+from .cache import CacheStore, InMemoryCache, restamp
+from .hashing import question_cache_key
+from .llm import LLMClient, LLMReply
+from .normalize import normalize
+from .parser import parse_reply
+from .prompts import PROMPT_VERSION, build_payload
+from .router import RoutingConfig, route
+from .scoring import awarded_items, forced_zero_reason, reason_text, score_answer, score_items
+from .schema import Grade, Question, Submission
+
+logger = logging.getLogger("gapi.pipeline")
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineConfig:
+    batch_size: int = 20
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
+
+    def __post_init__(self):
+        if not 20 <= self.batch_size <= 50:
+            raise ValueError("batch_size must be between 20 and 50")
+
+
+def _chunks(items: list, size: int):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+class Pipeline:
+    def __init__(
+        self,
+        question: Question,
+        client: LLMClient,
+        *,
+        model: str,
+        provider: str,
+        cache: CacheStore | None = None,
+        config: PipelineConfig | None = None,
+        prompt_version: str = PROMPT_VERSION,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        if not model or not provider:
+            raise ValueError("model and provider are required for cache keying")
+        self.question = question
+        self.client = client
+        self.model = model
+        self.provider = provider
+        self.cache = cache if cache is not None else InMemoryCache()
+        self.config = config if config is not None else PipelineConfig()
+        self.prompt_version = prompt_version
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+        self.calls = 0
+        self.retry_calls = 0
+        self._grades: dict[str, Grade] = {}
+        self._key_of: dict[str, str] = {}
+        self._hash_of: dict[str, str] = {}
+        self._overrides: dict[str, tuple[str, ...]] = {}
+        self._override_log: list[dict] = []
+        self._unique_keys = 0
+
+    # -- helpers -------------------------------------------------------------
+    def _key(self, hash_form: str) -> str:
+        return question_cache_key(
+            self.question, hash_form,
+            model=self.model, provider=self.provider, prompt_version=self.prompt_version,
+        )
+
+    def _grade_from_items(
+        self, submission_id: str, grader_form: str, item_ids, *, tier: int,
+        reply: LLMReply | None = None, low_confidence: bool = False,
+        validation_failed: bool = False, extra_flags: Sequence[str] = (),
+    ) -> Grade:
+        result = score_answer(self.question, grader_form, item_ids)
+        status, flags = route(
+            self.question, grader_form, result.score,
+            low_confidence=low_confidence, validation_failed=validation_failed,
+            config=self.config.routing,
+        )
+        all_flags = list(flags) + list(extra_flags)
+        if result.forced_zero:
+            all_flags.append(result.forced_zero)
+        return Grade(
+            submission_id=submission_id,
+            item_ids=list(result.item_ids),
+            score=result.score,
+            max_score=result.max_score,
+            reason=result.reason,
+            tier=tier,
+            status=status,
+            flags=all_flags,
+            model=reply.model if reply else "local",
+            provider=reply.provider if reply else "local",
+            prompt_version=self.prompt_version,
+            rubric_version=self.question.rubric_version,
+        )
+
+    def _store(self, key: str, hash_form: str, grade: Grade) -> None:
+        if grade.status == "auto":
+            self.cache.put(key, hash_form, grade)
+
+    # -- batching ------------------------------------------------------------
+    def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
+        payload = build_payload(self.question, [g for _, g, _ in items])
+        reply = self.client.complete(payload)
+        self.calls += 1
+        parsed = parse_reply(reply.text, self.question, len(items))
+        tier = 1 if attempt == 1 else 2
+
+        for index, (key, grader, hash_form) in enumerate(items, start=1):
+            if index not in parsed.items:
+                continue
+            grade = self._grade_from_items(
+                "PENDING", grader, parsed.items[index], tier=tier, reply=reply,
+                low_confidence=index in parsed.low_confidence,
+            )
+            results[key] = grade
+            self._store(key, hash_form, grade)
+
+        if not parsed.retry:
+            return
+
+        retry_items = [items[i - 1] for i in parsed.retry]
+        if attempt == 1:
+            self.retry_calls += 1
+            logger.info("retrying %d answer(s) in a new batch (dirty=%s)", len(retry_items), parsed.dirty)
+            self._run_batch(retry_items, results, attempt=2)
+            return
+
+        for key, grader, _ in retry_items:
+            results[key] = self._grade_from_items(
+                "PENDING", grader, (), tier=3, reply=reply,
+                validation_failed=True, extra_flags=("retry_exhausted",),
+            )
+
+    # -- public --------------------------------------------------------------
+    def grade(self, submissions: Sequence[Submission]) -> list[Grade]:
+        if not submissions:
+            return []
+
+        seen_ids: set[str] = set()
+        entries: list[tuple[Submission, str, str, str]] = []
+        for sub in submissions:
+            if sub.question_id != self.question.question_id:
+                raise ValueError(f"submission {sub.submission_id} has a different question_id")
+            if sub.submission_id in seen_ids:
+                raise ValueError(f"duplicate submission_id: {sub.submission_id}")
+            seen_ids.add(sub.submission_id)
+            grader, hash_form = normalize(sub.answer, self.question)
+            key = self._key(hash_form)
+            self._hash_of[key] = hash_form
+            entries.append((sub, grader, hash_form, key))
+
+        reps: dict[str, tuple[Submission, str, str, str]] = {}
+        for entry in entries:
+            reps.setdefault(entry[3], entry)
+        self._unique_keys = len(reps)
+
+        results: dict[str, Grade] = {}
+        pending: list[tuple[str, str, str]] = []
+
+        for key, (sub, grader, hash_form, _) in reps.items():
+            if key in self._overrides:
+                results[key] = self._override_grade(key, self._overrides[key])
+                continue
+            cached = self.cache.get(key, hash_form)
+            if cached is not None:
+                results[key] = cached.model_copy(
+                    update={"tier": 0, "flags": list(cached.flags) + ["cache_hit"]}
+                )
+                continue
+            if forced_zero_reason(self.question, grader) is not None:
+                grade = self._grade_from_items("PENDING", grader, (), tier=0)
+                results[key] = grade
+                self._store(key, hash_form, grade)
+                continue
+            pending.append((key, grader, hash_form))
+
+        for chunk in _chunks(pending, self.config.batch_size):
+            self._run_batch(chunk, results, attempt=1)
+
+        out: list[Grade] = []
+        for sub, _, _, key in entries:
+            grade = restamp(results[key], sub.submission_id)
+            self._grades[sub.submission_id] = grade
+            self._key_of[sub.submission_id] = key
+            out.append(grade)
+        return out
+
+    # -- overrides -----------------------------------------------------------
+    def _override_grade(self, key: str, item_ids: tuple[str, ...]) -> Grade:
+        ids = awarded_items(self.question, item_ids)
+        return Grade(
+            submission_id="OVERRIDE",
+            item_ids=list(ids),
+            score=score_items(self.question, ids),
+            max_score=self.question.max_score,
+            reason=reason_text(self.question, ids),
+            tier=0,
+            status="auto",
+            flags=["teacher_override"],
+            model=self.model,
+            provider=self.provider,
+            prompt_version=self.prompt_version,
+            rubric_version=self.question.rubric_version,
+        )
+
+    def apply_teacher_override(self, key: str, item_ids, *, teacher_id: str, reason: str) -> int:
+        if not teacher_id or not reason:
+            raise ValueError("a teacher override requires who (teacher_id) and why (reason)")
+        ids = awarded_items(self.question, item_ids)
+        self._overrides[key] = ids
+        template = self._override_grade(key, ids)
+
+        if key in self._hash_of:
+            self.cache.put(key, self._hash_of[key], template)
+
+        affected = [sid for sid, k in self._key_of.items() if k == key]
+        for sid in affected:
+            self._grades[sid] = restamp(template, sid)
+
+        when = self._clock().isoformat()
+        self._override_log.append({
+            "key": key, "teacher_id": teacher_id, "reason": reason, "when": when,
+            "item_ids": list(ids), "score": template.score, "affected": list(affected),
+        })
+        logger.info(
+            "teacher override key=%s who=%s when=%s why=%s affected=%d",
+            key, teacher_id, when, reason, len(affected),
+        )
+        return len(affected)
+
+    @property
+    def grades(self) -> list[Grade]:
+        return list(self._grades.values())
+
+    @property
+    def override_log(self) -> tuple[dict, ...]:
+        return tuple(self._override_log)
+
+    def stats(self) -> dict:
+        return {
+            "calls": self.calls,
+            "retry_calls": self.retry_calls,
+            "unique_keys": self._unique_keys,
+            "graded": len(self._grades),
+            "overrides": len(self._override_log),
+        }

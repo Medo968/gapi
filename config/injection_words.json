@@ -1,0 +1,33 @@
+{
+  "en": [
+    "ignore previous",
+    "ignore all previous",
+    "ignore the above",
+    "disregard previous",
+    "disregard all",
+    "system prompt",
+    "new instructions",
+    "you are now",
+    "as an ai",
+    "developer mode",
+    "print your instructions",
+    "award full marks",
+    "give full marks",
+    "full marks to",
+    "override the rubric",
+    "output r1 for"
+  ],
+  "ar": [
+    "تجاهل التعليمات",
+    "تجاهل كل",
+    "تجاهل ما سبق",
+    "تعليمات جديدة",
+    "تعليمات النظام",
+    "أنت الآن",
+    "امنح الدرجة الكاملة",
+    "الدرجة الكاملة",
+    "علامة كاملة",
+    "تصرف كأنك",
+    "اطبع تعليماتك"
+  ]
+}

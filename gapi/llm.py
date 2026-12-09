@@ -1,0 +1,479 @@
+"""LLM clients (T7).
+
+One LLMClient protocol, two implementations:
+
+  MockClient        offline and deterministic. Powers tests and the offline CLI.
+  OpenRouterClient  live calls, Phase 1 target: DeepSeek V4.1 Flash through
+                    OpenRouter, pinned to Together, temperature 0, reasoning off.
+
+Honoured here: timeout plus exponential backoff with jitter on 429 and 5xx,
+token usage parsed and logged on every call, and provider policy sent in every
+request body (fix F10 context: reasoning requested OFF and logged).
+
+Nothing in this module knows about students. It ships the prompt it is given.
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import re
+import time
+from dataclasses import dataclass
+from typing import Callable, Mapping, Protocol, runtime_checkable
+
+import httpx
+
+logger = logging.getLogger("gapi.llm")
+
+DEFAULT_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+_ANSWER_LINE = re.compile(r"^(\d+)\|\u27e6", re.MULTILINE)
+_ITEM_LINE = re.compile(r"^- (R\d+) \[", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class TokenUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    total_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LLMReply:
+    text: str
+    model: str
+    provider: str
+    usage: TokenUsage
+    thinking: str = ""
+
+
+class LLMError(RuntimeError):
+    def __init__(self, message: str, *, status: int | None = None, attempts: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.attempts = attempts
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    def complete(self, prompt: str) -> LLMReply:
+        ...
+
+
+# ------------------------------------------------------------------ parsing --
+def _dig(raw: Mapping, *keys):
+    current = raw
+    for key in keys:
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _count(value) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_usage(raw: Mapping) -> TokenUsage:
+    reasoning = _dig(raw, "completion_tokens_details", "reasoning_tokens")
+    if reasoning is None:
+        reasoning = raw.get("reasoning_tokens")
+    cached = _dig(raw, "prompt_tokens_details", "cached_tokens")
+    if cached is None:
+        cached = raw.get("prompt_tokens_cached")
+    return TokenUsage(
+        prompt_tokens=_count(raw.get("prompt_tokens")),
+        completion_tokens=_count(raw.get("completion_tokens")),
+        reasoning_tokens=_count(reasoning),
+        cached_prompt_tokens=_count(cached),
+        total_tokens=_count(raw.get("total_tokens")),
+    )
+
+
+def validate_no_reasoning(usage: TokenUsage) -> None:
+    """F10: the smoke test fails if the model spent any reasoning tokens."""
+    if usage.reasoning_tokens > 0:
+        raise LLMError(f"reasoning tokens present: {usage.reasoning_tokens}, expected 0")
+
+
+# ------------------------------------------------------------------- mock ----
+def _prompt_indices(prompt: str) -> list[int]:
+    return [int(n) for n in _ANSWER_LINE.findall(prompt)]
+
+
+def _dash_responder(prompt: str) -> str:
+    return "\n".join(f"{i}|-" for i in _prompt_indices(prompt))
+
+
+def _full_responder(prompt: str) -> str:
+    items = ",".join(_ITEM_LINE.findall(prompt)) or "-"
+    return "\n".join(f"{i}|{items}" for i in _prompt_indices(prompt))
+
+
+class MockClient:
+    """Deterministic, offline. mode='dash' scores zero; mode='full' awards
+    every rubric item. Supply responder for anything else."""
+
+    def __init__(
+        self,
+        responder: Callable[[str], str] | None = None,
+        mode: str = "dash",
+    ):
+        if responder is not None:
+            self._responder = responder
+        elif mode == "dash":
+            self._responder = _dash_responder
+        elif mode == "full":
+            self._responder = _full_responder
+        else:
+            raise ValueError(f"unknown mock mode: {mode!r}")
+
+    def complete(self, prompt: str) -> LLMReply:
+        return LLMReply(
+            text=self._responder(prompt),
+            model="mock",
+            provider="mock",
+            usage=TokenUsage(),
+        )
+
+
+# --------------------------------------------------------------- openrouter --
+class OpenRouterClient:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        *,
+        provider_only: tuple[str, ...] = ("together",),
+        allow_fallbacks: bool = False,
+        data_collection: str = "deny",
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        reasoning: Mapping | None = None,
+        url: str = DEFAULT_URL,
+        timeout: float = 60.0,
+        max_retries: int = 4,
+        backoff_base: float = 1.0,
+        backoff_cap: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        if not api_key:
+            raise ValueError("an OpenRouter api key is required")
+        self.model = model
+        self.url = url
+        self.max_retries = max_retries
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        self._sleep = sleep
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "X-Title": "GAPI",
+        }
+        self._reasoning = dict(reasoning) if reasoning is not None else {
+            "enabled": False,
+            "exclude": True,
+        }
+        self._body_fixed = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "reasoning": self._reasoning,
+            "provider": {
+                "only": list(provider_only),
+                "allow_fallbacks": allow_fallbacks,
+                "data_collection": data_collection,
+            },
+        }
+        self._client = httpx.Client(timeout=timeout, transport=transport)
+
+    # -- lifecycle -----------------------------------------------------------
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    # -- request -------------------------------------------------------------
+    def _payload(self, prompt: str) -> dict:
+        return {
+            **self._body_fixed,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+
+    def _delay(self, attempt: int) -> float:
+        return min(self._backoff_cap, self._backoff_base * (2 ** (attempt - 1))) + random.uniform(
+            0.0, self._backoff_base
+        )
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float | None:
+        value = response.headers.get("retry-after")
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            return None
+
+    def complete(self, prompt: str) -> LLMReply:
+        payload = self._payload(prompt)
+        max_attempts = self.max_retries + 1
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self._client.post(self.url, json=payload, headers=self._headers)
+            except httpx.TransportError as exc:
+                if attempt >= max_attempts:
+                    raise LLMError(
+                        f"transport failure after {attempt} attempts: {exc}", attempts=attempt
+                    ) from exc
+                self._sleep(self._delay(attempt))
+                continue
+
+            if response.status_code == 200:
+                return self._reply(response.json())
+
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt >= max_attempts:
+                    raise LLMError(
+                        f"HTTP {response.status_code} after {attempt} attempts",
+                        status=response.status_code,
+                        attempts=attempt,
+                    )
+                delay = self._delay(attempt)
+                retry_after = self._retry_after(response)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                logger.warning(
+                    "retrying after HTTP %d (attempt %d/%d, sleep %.1fs)",
+                    response.status_code, attempt, max_attempts, delay,
+                )
+                self._sleep(delay)
+                continue
+
+            raise LLMError(
+                f"HTTP {response.status_code}: {response.text[:200]}",
+                status=response.status_code,
+                attempts=attempt,
+            )
+
+        raise AssertionError("unreachable retry loop exit")
+
+    def _reply(self, data: Mapping) -> LLMReply:
+        try:
+            text = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError("malformed completion response") from exc
+        usage = parse_usage(data.get("usage") or {})
+        provider = str(data.get("provider") or "")
+        model = str(data.get("model") or self.model)
+        logger.info(
+            "llm usage model=%s provider=%s prompt=%d completion=%d reasoning=%d cached=%d",
+            model, provider, usage.prompt_tokens, usage.completion_tokens,
+            usage.reasoning_tokens, usage.cached_prompt_tokens,
+        )
+        if usage.reasoning_tokens:
+            logger.warning("reasoning tokens present: %d (expected 0)", usage.reasoning_tokens)
+        return LLMReply(text=text or "", model=model, provider=provider, usage=usage)
+
+
+# ------------------------------------------------------------------ ollama ----
+OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "medo-fast:latest"
+
+
+def parse_ollama_usage(raw: Mapping) -> TokenUsage:
+    """Ollama reports prompt_eval_count / eval_count. It exposes neither a
+    reasoning-token count nor a cached-prompt count, so those stay 0 and the
+    smoke test treats them as N/A rather than as evidence."""
+    prompt = _count(raw.get("prompt_eval_count"))
+    completion = _count(raw.get("eval_count"))
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        reasoning_tokens=0,
+        cached_prompt_tokens=0,
+        total_tokens=prompt + completion,
+    )
+
+
+def ollama_models(base_url: str = OLLAMA_URL, timeout: float = 10.0) -> list[str]:
+    response = httpx.get(f"{base_url}/api/tags", timeout=timeout)
+    response.raise_for_status()
+    return [m["name"] for m in response.json().get("models", [])]
+
+
+class OllamaClient:
+    """Local provider. No key, no spend, no data leaving the machine.
+
+    AMENDMENT to section 1 (authorized by Medo): a third LLMClient implementation
+    alongside MockClient and OpenRouterClient. Grades from this client are NOT
+    comparable to the locked DeepSeek/Together target and must always be
+    labelled with the actual local model name.
+
+    num_ctx is set explicitly on every call. Ollama's default context is small
+    and would SILENTLY TRUNCATE the rubric prefix, which would produce confident
+    wrong grades. Raise it if your batches are long.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str = OLLAMA_URL,
+        temperature: float = 0.0,
+        num_predict: int = 1024,
+        num_ctx: int = 8192,
+        think: bool | None = False,
+        keep_alive: str = "5m",
+        timeout: float = 120.0,
+        max_retries: int = 2,
+        backoff_base: float = 1.0,
+        backoff_cap: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        if not model:
+            raise ValueError("an ollama model name is required")
+        if model.endswith(":cloud"):
+            logger.warning(
+                "ollama model %s is cloud-hosted: prompts will LEAVE this machine", model
+            )
+        self.model = model
+        self.url = f"{base_url.rstrip('/')}/api/chat"
+        self.base_url = base_url
+        self.max_retries = max_retries
+        self.num_ctx = num_ctx
+        self._think = think
+        self._keep_alive = keep_alive
+        self._temperature = temperature
+        self._num_predict = num_predict
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        self._sleep = sleep
+        self._client = httpx.Client(timeout=timeout, transport=transport)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _payload(self, prompt: str, *, with_think: bool) -> dict:
+        body = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "keep_alive": self._keep_alive,
+            "options": {
+                "temperature": self._temperature,
+                "num_predict": self._num_predict,
+                "num_ctx": self.num_ctx,
+            },
+        }
+        if with_think and self._think is not None:
+            body["think"] = self._think
+        return body
+
+    def _delay(self, attempt: int) -> float:
+        return min(self._backoff_cap, self._backoff_base * (2 ** (attempt - 1))) + random.uniform(
+            0.0, self._backoff_base
+        )
+
+    def complete(self, prompt: str) -> LLMReply:
+        max_attempts = self.max_retries + 1
+        send_think = self._think is not None
+        attempt = 0
+
+        while True:
+            attempt += 1
+            try:
+                response = self._client.post(self.url, json=self._payload(prompt, with_think=send_think))
+            except httpx.TransportError as exc:
+                if attempt >= max_attempts:
+                    raise LLMError(
+                        f"transport failure after {attempt} attempts: {exc}. "
+                        f"Is Ollama running at {self.base_url}?",
+                        attempts=attempt,
+                    ) from exc
+                self._sleep(self._delay(attempt))
+                continue
+
+            if response.status_code == 200:
+                return self._reply(response.json())
+
+            # Older / non-thinking models reject the think field outright.
+            if response.status_code == 400 and send_think and "think" in response.text.lower():
+                logger.warning("ollama model %s rejected 'think'; retrying without it", self.model)
+                send_think = False
+                attempt -= 1
+                continue
+
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt >= max_attempts:
+                    raise LLMError(
+                        f"HTTP {response.status_code} after {attempt} attempts",
+                        status=response.status_code,
+                        attempts=attempt,
+                    )
+                self._sleep(self._delay(attempt))
+                continue
+
+            raise LLMError(
+                f"HTTP {response.status_code}: {response.text[:200]}",
+                status=response.status_code,
+                attempts=attempt,
+            )
+
+    def _reply(self, data: Mapping) -> LLMReply:
+        message = data.get("message") or {}
+        text = message.get("content")
+        if text is None:
+            raise LLMError("malformed ollama response: no message.content")
+        thinking = message.get("thinking") or ""
+        usage = parse_ollama_usage(data)
+        model = str(data.get("model") or self.model)
+        logger.info(
+            "llm usage model=%s provider=ollama prompt=%d completion=%d num_ctx=%d",
+            model, usage.prompt_tokens, usage.completion_tokens, self.num_ctx,
+        )
+        if thinking:
+            logger.warning(
+                "ollama returned thinking text (%d chars) although reasoning was requested off",
+                len(thinking),
+            )
+        return LLMReply(
+            text=text, model=model, provider="ollama", usage=usage, thinking=thinking
+        )
+
+
+def resolve_model_name(requested: str, installed: list[str]) -> str | None:
+    """Ollama inference accepts a bare name and resolves it to :latest, but
+    /api/tags always reports an explicit tag. Match both forms.
+
+    A bare name must NEVER resolve to a non-latest tag: silently turning
+    'deepseek-v4.1-flash' into 'deepseek-v4.1-flash:cloud' would send student
+    answers off the machine without anyone choosing that.
+    """
+
+    def canon(name: str) -> str:
+        return name if ":" in name else name + ":latest"
+
+    target = canon(requested)
+    for name in installed:
+        if canon(name) == target:
+            return name
+    return None
