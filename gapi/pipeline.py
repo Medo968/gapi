@@ -24,7 +24,7 @@ from typing import Callable, Sequence
 
 from .cache import CacheStore, InMemoryCache, restamp
 from .hashing import question_cache_key
-from .llm import LLMClient, LLMReply
+from .llm import LLMClient, LLMError, LLMReply
 from .normalize import normalize
 from .parser import parse_reply
 from .prompts import PROMPT_VERSION, build_payload
@@ -39,10 +39,15 @@ logger = logging.getLogger("gapi.pipeline")
 class PipelineConfig:
     batch_size: int = 20
     routing: RoutingConfig = field(default_factory=RoutingConfig)
+    allow_small: bool = False
 
     def __post_init__(self):
-        if not 20 <= self.batch_size <= 50:
-            raise ValueError("batch_size must be between 20 and 50")
+        if self.allow_small:
+            if not 1 <= self.batch_size <= 50:
+                raise ValueError("batch_size must be between 1 and 50")
+        else:
+            if not 20 <= self.batch_size <= 50:
+                raise ValueError("batch_size must be between 20 and 50")
 
 
 def _chunks(items: list, size: int):
@@ -95,6 +100,8 @@ class Pipeline:
         reply: LLMReply | None = None, low_confidence: bool = False,
         validation_failed: bool = False, extra_flags: Sequence[str] = (),
     ) -> Grade:
+        """Build a Grade with the given provisional tier. After routing, if
+        status == 'review', the caller must set tier = 3."""
         result = score_answer(self.question, grader_form, item_ids)
         status, flags = route(
             self.question, grader_form, result.score,
@@ -104,13 +111,15 @@ class Pipeline:
         all_flags = list(flags) + list(extra_flags)
         if result.forced_zero:
             all_flags.append(result.forced_zero)
+        # C4: tier 3 if status == "review", otherwise keep the provisional tier.
+        final_tier = 3 if status == "review" else tier
         return Grade(
             submission_id=submission_id,
             item_ids=list(result.item_ids),
             score=result.score,
             max_score=result.max_score,
             reason=result.reason,
-            tier=tier,
+            tier=final_tier,
             status=status,
             flags=all_flags,
             model=reply.model if reply else "local",
@@ -126,17 +135,33 @@ class Pipeline:
     # -- batching ------------------------------------------------------------
     def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
         payload = build_payload(self.question, [g for _, g, _ in items])
-        reply = self.client.complete(payload)
+        try:
+            reply = self.client.complete(payload)
+        except LLMError as exc:
+            logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
+            if attempt == 1:
+                self.retry_calls += 1
+                self._run_batch(items, results, attempt=2)
+                return
+            for key, grader, _ in items:
+                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
+                results[key] = grade.model_copy(update={
+                    "status": "review",
+                    "flags": list(grade.flags) + ["llm_error", "retry_exhausted"],
+                })
+            return
         self.calls += 1
         parsed = parse_reply(reply.text, self.question, len(items))
-        tier = 1 if attempt == 1 else 2
+        tier = 2  # C4: LLM graded is tier 2; the "retried" flag marks retries
 
         for index, (key, grader, hash_form) in enumerate(items, start=1):
             if index not in parsed.items:
                 continue
+            extra = ["retried"] if attempt > 1 else ()
             grade = self._grade_from_items(
                 "PENDING", grader, parsed.items[index], tier=tier, reply=reply,
                 low_confidence=index in parsed.low_confidence,
+                extra_flags=extra,
             )
             results[key] = grade
             self._store(key, hash_form, grade)
@@ -185,16 +210,23 @@ class Pipeline:
 
         for key, (sub, grader, hash_form, _) in reps.items():
             if key in self._overrides:
-                results[key] = self._override_grade(key, self._overrides[key])
+                grade = self._override_grade(key, self._overrides[key])
+                # C4: override is tier 0, but if routed to review, bump to 3.
+                if grade.status == "review":
+                    grade = grade.model_copy(update={"tier": 3})
+                results[key] = grade
                 continue
             cached = self.cache.get(key, hash_form)
             if cached is not None:
                 results[key] = cached.model_copy(
                     update={"tier": 0, "flags": list(cached.flags) + ["cache_hit"]}
                 )
+                # C4: if the cached grade was routed to review, bump tier to 3.
+                if results[key].status == "review":
+                    results[key] = results[key].model_copy(update={"tier": 3})
                 continue
             if forced_zero_reason(self.question, grader) is not None:
-                grade = self._grade_from_items("PENDING", grader, (), tier=0)
+                grade = self._grade_from_items("PENDING", grader, (), tier=1)
                 results[key] = grade
                 self._store(key, hash_form, grade)
                 continue

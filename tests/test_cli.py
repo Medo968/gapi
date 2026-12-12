@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from gapi.cli import CliError, _UsageRecorder, main, make_client, read_answers, write_grades
-from gapi.llm import LLMReply, TokenUsage
+from gapi.cli import CliError, main, make_client, read_answers, write_grades
+from gapi.llm import LLMReply, TokenUsage, UsageRecorder
 
 pytestmark = pytest.mark.synthetic
 
@@ -127,7 +127,7 @@ def test_usage_recorder_sums_tokens():
                                              reasoning_tokens=0, cached_prompt_tokens=2,
                                              total_tokens=13))
 
-    rec = _UsageRecorder(Inner())
+    rec = UsageRecorder(Inner())
     rec.complete("a")
     rec.complete("b")
     assert rec.calls == 2

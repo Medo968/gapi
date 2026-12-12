@@ -28,30 +28,165 @@
     }
   ],
   "calibration": [
-    { "answer": "In the solid the ions are fixed in the lattice and cannot move; when molten the ions are free to move and carry the charge.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "Solid NaCl: ions locked in place. Molten NaCl: mobile ions that carry current.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "Because the solid has no free ions, but the liquid has free ions which conduct electricity.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "The ions in a solid cannot move. When melted they can move and carry charge.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "In solid sodium chloride the ions are held in fixed positions.", "item_ids": ["R1"] },
-    { "answer": "The ions are fixed in the lattice in the solid.", "item_ids": ["R1"] },
-    { "answer": "When molten the ions are free to move.", "item_ids": ["R2"] },
-    { "answer": "Molten NaCl has mobile ions.", "item_ids": ["R2"] },
-    { "answer": "The ions carry charge when they move.", "item_ids": ["R3"] },
-    { "answer": "Moving ions carry the current.", "item_ids": ["R3"] },
-    { "answer": "In the solid the ions cannot move, but in the liquid they can.", "item_ids": ["R1", "R2"] },
-    { "answer": "Solid: fixed ions. Molten: free ions.", "item_ids": ["R1", "R2"] },
-    { "answer": "Molten sodium chloride has free ions that carry charge.", "item_ids": ["R2", "R3"] },
-    { "answer": "The solid has fixed ions; the molten liquid conducts because charge is carried by moving ions.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "Electrons move through the solid.", "item_ids": [] },
-    { "answer": "Sodium chloride is a metal so it conducts.", "item_ids": [] },
-    { "answer": "", "item_ids": [] },
-    { "answer": "I don't know.", "item_ids": [] },
-    { "answer": "The solid does not conduct because it has no electrons.", "item_ids": [] },
-    { "answer": "In the solid the ions vibrate in fixed positions and cannot move from place to place.", "item_ids": ["R1"] },
-    { "answer": "Heat breaks the lattice so the ions are free to move and carry charge.", "item_ids": ["R2", "R3"] },
-    { "answer": "NaCl conducts when molten because ions move and carry charge; in the solid the ions are fixed.", "item_ids": ["R1", "R2", "R3"] },
-    { "answer": "Because molten NaCl contains ions.", "item_ids": ["R2"] },
-    { "answer": "The lattice is strong.", "item_ids": [] },
-    { "answer": "Solid ions are not free to move; molten ions are free to move and carry charge.", "item_ids": ["R1", "R2", "R3"] }
-  ]
+    {
+      "answer": "In the solid the ions are fixed in the lattice and cannot move; when molten the ions are free to move and carry the charge.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "Solid NaCl: ions locked in place. Molten NaCl: mobile ions that carry current.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "Because the solid has no free ions, but the liquid has free ions which conduct electricity.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "The ions in a solid cannot move. When melted they can move and carry charge.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "In solid sodium chloride the ions are held in fixed positions.",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "The ions are fixed in the lattice in the solid.",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "When molten the ions are free to move.",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "Molten NaCl has mobile ions.",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "The ions carry charge when they move.",
+      "item_ids": [
+        "R3"
+      ]
+    },
+    {
+      "answer": "Moving ions carry the current.",
+      "item_ids": [
+        "R3"
+      ]
+    },
+    {
+      "answer": "In the solid the ions cannot move, but in the liquid they can.",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "Solid: fixed ions. Molten: free ions.",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "Molten sodium chloride has free ions that carry charge.",
+      "item_ids": [
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "The solid has fixed ions; the molten liquid conducts because charge is carried by moving ions.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "Electrons move through the solid.",
+      "item_ids": []
+    },
+    {
+      "answer": "Sodium chloride is a metal so it conducts.",
+      "item_ids": []
+    },
+    {
+      "answer": "",
+      "item_ids": []
+    },
+    {
+      "answer": "I don't know.",
+      "item_ids": []
+    },
+    {
+      "answer": "The solid does not conduct because it has no electrons.",
+      "item_ids": []
+    },
+    {
+      "answer": "In the solid the ions vibrate in fixed positions and cannot move from place to place.",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "Heat breaks the lattice so the ions are free to move and carry charge.",
+      "item_ids": [
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "NaCl conducts when molten because ions move and carry charge; in the solid the ions are fixed.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    },
+    {
+      "answer": "Because molten NaCl contains ions.",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "The lattice is strong.",
+      "item_ids": []
+    },
+    {
+      "answer": "Solid ions are not free to move; molten ions are free to move and carry charge.",
+      "item_ids": [
+        "R1",
+        "R2",
+        "R3"
+      ]
+    }
+  ],
+  "pass_mark": 0.5,
+  "pass_mark_distance": 0.25,
+  "length_min": 0,
+  "length_max": 4000
 }

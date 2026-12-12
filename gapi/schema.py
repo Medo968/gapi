@@ -23,6 +23,11 @@ NonNegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 Lang = Literal["ar", "en"]
 Profile = Literal["text", "strict", "math"]
+# Tier meaning (C4, authorized by Medo):
+#   0 = cache hit or teacher override (no work done)
+#   1 = deterministic zero (empty or symbol-only answer, computed locally)
+#   2 = LLM graded (first attempt or retry; flag "retried" if retry)
+#   3 = status == "review" for any reason (routing trigger, validation failure, llm_error)
 Tier = Literal[0, 1, 2, 3]
 Status = Literal["auto", "review"]
 
@@ -87,6 +92,18 @@ class Question(_Contract):
     profile: Profile
     fold_letters: bool = False
     tolerance: NonNegative
+    # C6: optional routing thresholds. All default to None (off) so existing
+    # questions behave exactly as before.
+    pass_mark: float | None = Field(default=None, ge=0)
+    pass_mark_distance: float | None = Field(default=None, ge=0)
+    length_min: int | None = Field(default=None, ge=0)
+    length_max: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _routing_thresholds_consistent(self):
+        if self.pass_mark_distance is not None and self.pass_mark is None:
+            raise ValueError("pass_mark_distance requires pass_mark to be set")
+        return self
 
     @field_validator("exam_id", "question_id", "text", "rubric_version")
     @classmethod

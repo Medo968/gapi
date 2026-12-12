@@ -22,30 +22,157 @@
     }
   ],
   "calibration": [
-    { "answer": "H₂O، ذرتان", "item_ids": ["R1", "R2"] },
-    { "answer": "H2O و 2", "item_ids": ["R1", "R2"] },
-    { "answer": "الصيغة H₂O وعدد ذرات الهيدروجين ٢", "item_ids": ["R1", "R2"] },
-    { "answer": "ماء = H₂O، الهيدروجين ذرتان في الجزيء", "item_ids": ["R1", "R2"] },
-    { "answer": "H₂O", "item_ids": ["R1"] },
-    { "answer": "الصيغة هي H₂O فقط", "item_ids": ["R1"] },
-    { "answer": "H2O", "item_ids": ["R1"] },
-    { "answer": "ذرتان من الهيدروجين", "item_ids": ["R2"] },
-    { "answer": "عدد ذرات الهيدروجين 2", "item_ids": ["R2"] },
-    { "answer": "٢ ذرة هيدروجين", "item_ids": ["R2"] },
-    { "answer": "لا أعرف", "item_ids": [] },
-    { "answer": "", "item_ids": [] },
-    { "answer": "H₂O₂، ذرتان", "item_ids": ["R2"] },
-    { "answer": "CO₂، ذرتان", "item_ids": ["R2"] },
-    { "answer": "H₂O، ثلاث ذرات", "item_ids": ["R1"] },
-    { "answer": "H₂O، ذرة واحدة", "item_ids": ["R1"] },
-    { "answer": "الماء H₂O وعدد الهيدروجين ٢ ذرة", "item_ids": ["R1", "R2"] },
-    { "answer": "HO، ذرة واحدة", "item_ids": [] },
-    { "answer": "H₂O ثم 2 ذرة هيدروجين", "item_ids": ["R1", "R2"] },
-    { "answer": "HO₂، 2", "item_ids": ["R2"] },
-    { "answer": "الماء يتكون من هيدروجين وأكسجين", "item_ids": [] },
-    { "answer": "H₂O، الهيدروجين ٢ والأكسجين ١", "item_ids": ["R1", "R2"] },
-    { "answer": "2", "item_ids": ["R2"] },
-    { "answer": "H₂O₂", "item_ids": [] },
-    { "answer": "الصيغة الكيميائية H₂O، عدد ذرات الهيدروجين ذرتان اثنتان", "item_ids": ["R1", "R2"] }
-  ]
+    {
+      "answer": "H₂O، ذرتان",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "H2O و 2",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "الصيغة H₂O وعدد ذرات الهيدروجين ٢",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "ماء = H₂O، الهيدروجين ذرتان في الجزيء",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "H₂O",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "الصيغة هي H₂O فقط",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "H2O",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "ذرتان من الهيدروجين",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "عدد ذرات الهيدروجين 2",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "٢ ذرة هيدروجين",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "لا أعرف",
+      "item_ids": []
+    },
+    {
+      "answer": "",
+      "item_ids": []
+    },
+    {
+      "answer": "H₂O₂، ذرتان",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "CO₂، ذرتان",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "H₂O، ثلاث ذرات",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "H₂O، ذرة واحدة",
+      "item_ids": [
+        "R1"
+      ]
+    },
+    {
+      "answer": "الماء H₂O وعدد الهيدروجين ٢ ذرة",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "HO، ذرة واحدة",
+      "item_ids": []
+    },
+    {
+      "answer": "H₂O ثم 2 ذرة هيدروجين",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "HO₂، 2",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "الماء يتكون من هيدروجين وأكسجين",
+      "item_ids": []
+    },
+    {
+      "answer": "H₂O، الهيدروجين ٢ والأكسجين ١",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    },
+    {
+      "answer": "2",
+      "item_ids": [
+        "R2"
+      ]
+    },
+    {
+      "answer": "H₂O₂",
+      "item_ids": []
+    },
+    {
+      "answer": "الصيغة الكيميائية H₂O، عدد ذرات الهيدروجين ذرتان اثنتان",
+      "item_ids": [
+        "R1",
+        "R2"
+      ]
+    }
+  ],
+  "pass_mark": 0.5,
+  "pass_mark_distance": 0.25,
+  "length_min": 0,
+  "length_max": 4000
 }

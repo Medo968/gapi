@@ -164,7 +164,7 @@ def test_fold_letters_defaults_off(question_dict):
 
 def test_question_forbids_extra_fields(question_dict):
     with pytest.raises(ValidationError):
-        Question.model_validate(question_dict(pass_mark=1))
+        Question.model_validate(question_dict(not_a_real_field=1))
 
 
 # ---------------------------------------------------------------- Submission --
@@ -225,3 +225,32 @@ def test_grade_rejects_negative_score():
 def test_grade_rejects_duplicate_item_ids():
     with pytest.raises(ValidationError, match="duplicate"):
         Grade.model_validate(_grade(item_ids=["R1", "R1"]))
+
+
+# ------------------------------------------------- C6 optional routing fields --
+def test_question_routing_fields_optional_by_default(question_dict):
+    q = Question.model_validate(question_dict())
+    assert q.pass_mark is None
+    assert q.pass_mark_distance is None
+    assert q.length_min is None
+    assert q.length_max is None
+
+
+def test_question_routing_fields_accept_values(question_dict):
+    q = Question.model_validate(question_dict(
+        pass_mark=1.0, pass_mark_distance=0.5, length_min=2, length_max=100))
+    assert q.pass_mark == 1.0
+    assert q.pass_mark_distance == 0.5
+    assert q.length_min == 2
+    assert q.length_max == 100
+
+
+@pytest.mark.parametrize("field", ["pass_mark", "pass_mark_distance", "length_min", "length_max"])
+def test_question_routing_fields_reject_negative(question_dict, field):
+    with pytest.raises(ValidationError):
+        Question.model_validate(question_dict(**{field: -1}))
+
+
+def test_question_distance_requires_pass_mark(question_dict):
+    with pytest.raises(ValidationError):
+        Question.model_validate(question_dict(pass_mark_distance=0.5))

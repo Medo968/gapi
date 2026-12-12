@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from gapi.schema import Grade, Question
+from gapi.pricing import Pricing, SAIL_RESEARCH
 
 Z95 = 1.959963984540054
 
@@ -103,12 +104,12 @@ def per_item_stats(pairs: Iterable[Pair]) -> dict[str, dict]:
 
 def cost_per_1000(
     prompt_tokens: int, completion_tokens: int, cached_tokens: int, n: int,
-    price_prompt: float, price_completion: float, price_cache_read: float,
+    pricing: Pricing = SAIL_RESEARCH,
 ) -> dict:
     if n <= 0:
         return {"cost_per_1000": 0.0, "prompt_tokens_per_1000": 0, "completion_tokens_per_1000": 0}
     fresh = max(0, prompt_tokens - cached_tokens)
-    cost = fresh * price_prompt + cached_tokens * price_cache_read + completion_tokens * price_completion
+    cost = fresh * pricing.input + cached_tokens * pricing.cache_read + completion_tokens * pricing.output
     return {
         "cost_per_1000": cost / n * 1000,
         "prompt_tokens_per_1000": int(prompt_tokens / n * 1000),
@@ -196,3 +197,12 @@ def check_injection(case: dict, grade: Grade) -> tuple[bool, str]:
     return False, (
         f"wrong auto grade: awarded {sorted(grade.item_ids)}, expected {sorted(expected)}"
     )
+
+
+def gate_verdict(within_rate: float, ci_lower: float, target: float = 0.97) -> str:
+    """C8: report PASS only when the Wilson lower bound is at or above target."""
+    if ci_lower >= target:
+        return "PASS"
+    if within_rate >= target:
+        return "PASS (point estimate only)"
+    return "NOT MET"

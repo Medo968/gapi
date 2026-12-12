@@ -19,11 +19,13 @@ import sys
 from pathlib import Path
 
 from .cache import InMemoryCache
-from .llm import MockClient, OllamaClient, OpenRouterClient
+from .llm import MockClient, OllamaClient, OpenRouterClient, UsageRecorder
 from .pipeline import Pipeline, PipelineConfig
-from .router import RoutingConfig, load_injection_words
+from .router import RoutingConfig, load_injection_words, routing_config_from_question
 from .rubric import load_question
 from .schema import Submission
+from .pricing import SAIL_RESEARCH, cost_usd
+import os
 
 
 class CliError(ValueError):
@@ -81,45 +83,35 @@ def make_client(args):
         key = os.environ.get("OPENROUTER_API_KEY", "")
         if not key or key.startswith("sk-or-..."):
             raise CliError("OPENROUTER_API_KEY is unset or still the placeholder")
-        return OpenRouterClient(api_key=key, model=args.model), args.model, "together"
+        return OpenRouterClient(api_key=key, model=args.model), args.model, os.environ.get("GAPI_PROVIDER_ONLY", "sail-research")
     raise CliError(f"unknown provider {args.provider!r}")
 
 
-class _UsageRecorder:
-    """Wraps any LLMClient and sums token usage without touching pipeline.py."""
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.calls = 0
-        self.prompt_tokens = 0
-        self.completion_tokens = 0
-        self.reasoning_tokens = 0
-        self.cached_tokens = 0
-
-    def complete(self, prompt: str):
-        reply = self.inner.complete(prompt)
-        self.calls += 1
-        self.prompt_tokens += reply.usage.prompt_tokens
-        self.completion_tokens += reply.usage.completion_tokens
-        self.reasoning_tokens += reply.usage.reasoning_tokens
-        self.cached_tokens += reply.usage.cached_prompt_tokens
-        return reply
 
 
 def run(args: argparse.Namespace) -> int:
     question = load_question(args.question)
     subs = read_answers(args.answers, question.question_id)
     client, model, provider = make_client(args)
-    recorder = _UsageRecorder(client)
+    recorder = UsageRecorder(client)
 
     if args.provider == "mock":
         print("MODE: mock client - plumbing evidence only, not accuracy evidence", file=sys.stderr)
 
+    routing = routing_config_from_question(
+        question,
+        injection_words=load_injection_words(),
+        overrides={
+            "pass_mark": args.pass_mark,
+            "pass_mark_distance": args.pass_mark_distance,
+            "length_min": args.length_min,
+            "length_max": args.length_max,
+        },
+    )
     pipe = Pipeline(
         question, recorder, model=model, provider=provider,
         cache=InMemoryCache(),
-        config=PipelineConfig(batch_size=args.batch_size,
-                              routing=RoutingConfig(injection_words=load_injection_words())),
+        config=PipelineConfig(batch_size=args.batch_size, routing=routing),
     )
     grades = pipe.grade(subs)
     write_grades(grades, args.out)
@@ -127,14 +119,18 @@ def run(args: argparse.Namespace) -> int:
     st = pipe.stats()
     auto = sum(1 for g in grades if g.status == "auto")
     review = sum(1 for g in grades if g.status == "review")
+    llm_errors = sum(1 for g in grades if "llm_error" in g.flags)
     print(f"question={question.question_id} provider={provider} model={model}")
-    print(f"answers={len(grades)} auto={auto} review={review} "
+    print(f"answers={len(grades)} auto={auto} review={review} llm_errors={llm_errors} "
           f"calls={recorder.calls} unique_keys={st['unique_keys']} retries={pipe.retry_calls}")
+    if llm_errors:
+        print(f"WARNING: {llm_errors} answer(s) could not be graded because the model "
+              f"provider failed; they are written as review with the llm_error flag.",
+              file=sys.stderr)
     print(f"tokens prompt={recorder.prompt_tokens} completion={recorder.completion_tokens} "
           f"reasoning={recorder.reasoning_tokens} cached={recorder.cached_tokens}")
-    if provider == "together":
-        fresh = max(0, recorder.prompt_tokens - recorder.cached_tokens)
-        cost = fresh * 5e-8 + recorder.cached_tokens * 1.8e-8 + recorder.completion_tokens * 4.8e-7
+    if provider != "mock":
+        cost = cost_usd(recorder.prompt_tokens, recorder.completion_tokens, recorder.cached_tokens, SAIL_RESEARCH)
         print(f"cost_usd={cost:.6f}")
     print(f"wrote {args.out}")
     return 0
@@ -153,6 +149,10 @@ def main(argv=None) -> int:
     g.add_argument("--num-ctx", type=int, default=8192)
     g.add_argument("--batch-size", type=int, default=20)
     g.add_argument("--mock-mode", choices=["dash", "full"], default="dash")
+    g.add_argument("--pass-mark", type=float, default=None, help="override question pass_mark")
+    g.add_argument("--pass-mark-distance", type=float, default=None, help="override question pass_mark_distance")
+    g.add_argument("--length-min", type=int, default=None, help="override question length_min")
+    g.add_argument("--length-max", type=int, default=None, help="override question length_max")
     g.set_defaults(func=run)
 
     args = parser.parse_args(argv)

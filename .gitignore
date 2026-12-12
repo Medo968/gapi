@@ -33,3 +33,7 @@ Thumbs.db
 .idea/
 .vscode/
 .pymedo/
+
+# --- run dumps (Phase 1 output) ----------------------------------------------
+run-output/
+*.txt

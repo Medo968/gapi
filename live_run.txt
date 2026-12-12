@@ -1,4 +1,0 @@
-question=SAMPLE-AR-Q1 provider=ollama model=medo-fast:latest
-answers=20 auto=19 review=1 calls=1 unique_keys=20 retries=0
-tokens prompt=1013 completion=92 reasoning=0 cached=0
-wrote out\demo_live.jsonl

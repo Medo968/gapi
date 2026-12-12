@@ -25,17 +25,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evals.metrics import (  # noqa: E402
+from evals.metrics import (
+    gate_verdict,  # noqa: E402
     Pair, check_injection, cost_per_1000, load_gold, load_injection,
     per_item_stats, summarize,
 )
 from gapi.cache import InMemoryCache  # noqa: E402
-from gapi.llm import MockClient, OllamaClient, OpenRouterClient  # noqa: E402
+from gapi.llm import MockClient, OllamaClient, OpenRouterClient, UsageRecorder  # noqa: E402
 from gapi.pipeline import Pipeline, PipelineConfig  # noqa: E402
-from gapi.router import RoutingConfig, load_injection_words  # noqa: E402
+from gapi.router import RoutingConfig, load_injection_words, routing_config_from_question  # noqa: E402
 from gapi.rubric import load_question  # noqa: E402
 from gapi.scoring import score_items  # noqa: E402
 from gapi.schema import Submission  # noqa: E402
+from gapi.pricing import SAIL_RESEARCH  # noqa: E402
+import os
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_TEST_ANSWERS = 300
@@ -50,15 +53,22 @@ def _client(args):
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not key or key.startswith("sk-or-..."):
         raise SystemExit("OPENROUTER_API_KEY is unset or still the placeholder")
-    return OpenRouterClient(api_key=key, model=args.model), args.model, "together"
+    return OpenRouterClient(api_key=key, model=args.model), args.model, os.environ.get("GAPI_PROVIDER_ONLY", "sail-research")
 
 
 def _pipeline(question, args, batch_size):
     client, model, provider = _client(args)
-    cfg = PipelineConfig(
-        batch_size=batch_size,
-        routing=RoutingConfig(injection_words=load_injection_words()),
+    routing = routing_config_from_question(
+        question,
+        injection_words=load_injection_words(),
+        overrides={
+            "pass_mark": getattr(args, "pass_mark", None),
+            "pass_mark_distance": getattr(args, "pass_mark_distance", None),
+            "length_min": getattr(args, "length_min", None),
+            "length_max": getattr(args, "length_max", None),
+        },
     )
+    cfg = PipelineConfig(batch_size=batch_size, routing=routing, allow_small=True)
     return Pipeline(question, client, model=model, provider=provider,
                     cache=InMemoryCache(), config=cfg)
 
@@ -160,8 +170,16 @@ def run_gold(question, args):
 
     primary = accepted[0] if accepted else 20
     pairs_by_size = {}
+    recorders_by_size = {}
+    recorder = None
     for size in accepted or [20]:
-        pipe = _pipeline(question, args, size)
+        client, model, provider = _client(args)
+        recorder = UsageRecorder(client)
+        recorders_by_size[size] = recorder
+        pipe = Pipeline(question, recorder, model=model, provider=provider,
+                        cache=InMemoryCache(),
+                        config=PipelineConfig(batch_size=size,
+                                              routing=RoutingConfig(injection_words=load_injection_words())))
         subs = [
             Submission(submission_id=f"G{i}", student_id="GOLD",
                        question_id=question.question_id, answer=r["answer"])
@@ -218,19 +236,20 @@ def run_gold(question, args):
     if args.mock:
         print("N/A   mock client reports no token usage")
     else:
-        print(f"calls={pipe.calls} retry_calls={pipe.retry_calls} "
-              f"unique_keys={pipe.stats()['unique_keys']}")
-        out = cost_per_1000(
-            prompt_tokens=args.prompt_tokens, completion_tokens=args.completion_tokens,
-            cached_tokens=args.cached_tokens, n=len(rows),
-            price_prompt=5e-8, price_completion=4.8e-7, price_cache_read=1.8e-8,
-        )
-        print(f"cost/1000={out['cost_per_1000']:.4f} USD "
-              f"(supply measured totals via --prompt-tokens/--completion-tokens/--cached-tokens)")
+        for size, rec in sorted(recorders_by_size.items()):
+            out = cost_per_1000(
+                prompt_tokens=rec.prompt_tokens,
+                completion_tokens=rec.completion_tokens,
+                cached_tokens=rec.cached_tokens,
+                n=len(rows), pricing=SAIL_RESEARCH,
+            )
+            print(f"batch={size}: prompt/1000={out['prompt_tokens_per_1000']} "
+                  f"completion/1000={out['completion_tokens_per_1000']} "
+                  f"cost/1000={out['cost_per_1000']:.6f} USD")
 
     overall = summarize(pairs, tolerance)
-    print("\nGATE within-tolerance >= 0.97:",
-          "PASS" if overall["within_rate"] >= 0.97 else "NOT MET")
+    verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
+        print(f"\nGATE within-tolerance >= 0.97: {verdict}")
     print("GATE review share: requires Medo's acceptance threshold (not configured)")
 
 
@@ -249,9 +268,11 @@ def main():
     p.add_argument("--injection-only", action="store_true")
     p.add_argument("--batch-sizes", default="20,40")
     p.add_argument("--certify-real-teacher-gold", action="store_true")
-    p.add_argument("--prompt-tokens", type=int, default=0)
-    p.add_argument("--completion-tokens", type=int, default=0)
-    p.add_argument("--cached-tokens", type=int, default=0)
+    p.add_argument("--pass-mark", type=float, default=None)
+    p.add_argument("--pass-mark-distance", type=float, default=None)
+    p.add_argument("--length-min", type=int, default=None)
+    p.add_argument("--length-max", type=int, default=None)
+
     args = p.parse_args()
 
     question = load_question(args.question)

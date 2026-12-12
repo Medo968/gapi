@@ -1,7 +1,12 @@
 """Cache key derivation (T3). Fixes F6 and F3.
 
     key = SHA-256 of the UTF-8 JSON array
-          [exam_id, question_id, rubric_version, grading_config_version, hash_form]
+          [exam_id, question_id, rubric_version, grading_config_version,
+           content_version, hash_form]
+
+    content_version (C7) hashes the question text, rubric item texts/points, and
+    normalized calibration answers, so editing content without bumping
+    rubric_version still invalidates the cache.
 
     grading_config_version = SHA-256 of the UTF-8 JSON array
           [model, provider, prompt_version, profile, fold_letters]
@@ -21,6 +26,7 @@ import hashlib
 import json
 from typing import Any
 
+from .normalize import normalize
 from .schema import Question
 
 
@@ -47,9 +53,10 @@ def cache_key(
     question_id: str,
     rubric_version: str,
     grading_config_version: str,
+    content_version: str,
     hash_form: str,
 ) -> str:
-    return _digest([exam_id, question_id, rubric_version, grading_config_version, hash_form])
+    return _digest([exam_id, question_id, rubric_version, grading_config_version, content_version, hash_form])
 
 
 def question_cache_key(
@@ -61,14 +68,40 @@ def question_cache_key(
     prompt_version: str,
 ) -> str:
     """Preferred entry point: profile and fold flag are read off the question,
-    so a caller cannot pass a config that disagrees with the normalization."""
+    so a caller cannot pass a config that disagrees with the normalization.
+    The question content version is folded in so editing question text, rubric
+    text/points, or calibration answers without bumping rubric_version changes
+    the key."""
     config_version = grading_config_version(
         model, provider, prompt_version, question.profile, question.fold_letters
     )
+    content_version = question_content_version(question)
     return cache_key(
         question.exam_id,
         question.question_id,
         question.rubric_version,
         config_version,
+        content_version,
         hash_form,
     )
+
+
+def question_content_version(question: Question) -> str:
+    """Hash the question text, rubric items (id/text/points), and normalized
+    calibration answers (hash_form + item_ids). Sorted so reordering is a no-op.
+
+    Result: editing any of these without bumping rubric_version changes the key.
+    """
+    parts = [
+        question.text,
+        sorted(
+            [(item.id, item.text_ar, item.text_en, item.points) for item in question.items],
+            key=lambda x: x[0],
+        ),
+    ]
+    cal_rows = []
+    for cal in question.calibration:
+        _, hash_form = normalize(cal.answer, question)
+        cal_rows.append((hash_form, tuple(sorted(cal.item_ids))))
+    parts.append(sorted(cal_rows))
+    return _digest(parts)

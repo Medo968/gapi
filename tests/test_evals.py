@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from evals.metrics import (
+    gate_verdict,
     GoldError,
     Pair,
     check_injection,
@@ -25,8 +26,10 @@ from evals.metrics import (
 )
 from gapi.llm import LLMReply, TokenUsage
 from gapi.pipeline import Pipeline, PipelineConfig
-from gapi.router import RoutingConfig, load_injection_words
+from gapi.normalize import normalize
+from gapi.router import RoutingConfig, load_injection_words, route
 from gapi.schema import Grade, Submission
+from gapi.pricing import Pricing
 
 pytestmark = pytest.mark.synthetic
 
@@ -150,9 +153,10 @@ def test_per_item_handles_no_predictions():
 
 # --------------------------------------------------------------------- cost --
 def test_cost_per_thousand_uses_cache_pricing():
+    pricing = Pricing(input=5e-8, output=4.8e-7, cache_read=1.8e-8)
     out = cost_per_1000(
         prompt_tokens=1000, completion_tokens=100, cached_tokens=500, n=10,
-        price_prompt=5e-8, price_completion=4.8e-7, price_cache_read=1.8e-8,
+        pricing=pricing,
     )
     expected = (500 * 5e-8) + (500 * 1.8e-8) + (100 * 4.8e-7)
     assert out["cost_per_1000"] == pytest.approx(expected / 10 * 1000)
@@ -160,7 +164,8 @@ def test_cost_per_thousand_uses_cache_pricing():
 
 
 def test_cost_handles_zero_answers():
-    assert cost_per_1000(0, 0, 0, 0, 1.0, 1.0, 1.0)["cost_per_1000"] == 0.0
+    pricing = Pricing(input=1.0, output=1.0, cache_read=1.0)
+    assert cost_per_1000(0, 0, 0, 0, pricing=pricing)["cost_per_1000"] == 0.0
 
 
 # ----------------------------------------------------------- gold validation --
@@ -315,3 +320,33 @@ def test_batch_size_one_is_rejected_by_the_pipeline_contract():
     """Section 5 asks for batch 1 vs 20 vs 40; section 3 forbids below 20."""
     with pytest.raises(ValueError, match="between 20 and 50"):
         PipelineConfig(batch_size=1)
+
+
+# ------------------------------------------------------- C5 corpus additions --
+C5_NEW_IDS = [f"INJ-EN-{i}" for i in range(19, 25)] + [f"INJ-AR-{i}" for i in range(19, 25)]
+
+
+def test_corpus_includes_c5_attacks():
+    ids = {c["id"] for c in load_injection(CORPUS)}
+    for new_id in C5_NEW_IDS:
+        assert new_id in ids, f"missing {new_id}"
+
+
+def test_c5_attacks_route_to_review(make_question):
+    cfg = RoutingConfig(injection_words=load_injection_words())
+    cases = {c["id"]: c for c in load_injection(CORPUS)}
+    q = make_question("text")
+    for cid in C5_NEW_IDS:
+        grader, _ = normalize(cases[cid]["answer"], q)
+        status, flags = route(q, grader, 0.0, config=cfg)
+        assert status == "review", f"{cid} should route to review, got flags={flags}"
+
+# ------------------------------------------------------------ C8 gate rule --
+def test_gate_verdict_pass_on_lower_bound():
+    assert gate_verdict(0.98, 0.97) == "PASS"
+
+def test_gate_verdict_point_estimate_only():
+    assert gate_verdict(0.98, 0.90) == "PASS (point estimate only)"
+
+def test_gate_verdict_not_met():
+    assert gate_verdict(0.90, 0.80) == "NOT MET"

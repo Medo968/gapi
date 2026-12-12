@@ -477,3 +477,27 @@ def resolve_model_name(requested: str, installed: list[str]) -> str | None:
         if canon(name) == target:
             return name
     return None
+
+class UsageRecorder:
+    """Wraps any LLMClient and sums token usage across calls.
+
+    Used by cli.py and run_eval.py so the token report comes from what the
+    model actually consumed, not from hand-typed CLI flags.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.reasoning_tokens = 0
+        self.cached_tokens = 0
+
+    def complete(self, prompt: str):
+        reply = self.inner.complete(prompt)
+        self.calls += 1
+        self.prompt_tokens += reply.usage.prompt_tokens
+        self.completion_tokens += reply.usage.completion_tokens
+        self.reasoning_tokens += reply.usage.reasoning_tokens
+        self.cached_tokens += reply.usage.cached_prompt_tokens
+        return reply

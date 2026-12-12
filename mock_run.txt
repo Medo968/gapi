@@ -1,5 +1,0 @@
-MODE: mock client - plumbing evidence only, not accuracy evidence
-question=SAMPLE-AR-Q1 provider=mock model=mock
-answers=20 auto=19 review=1 calls=1 unique_keys=20 retries=0
-tokens prompt=0 completion=0 reasoning=0 cached=0
-wrote out\demo_mock.jsonl
