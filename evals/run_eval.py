@@ -249,7 +249,7 @@ def run_gold(question, args):
 
     overall = summarize(pairs, tolerance)
     verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
-        print(f"\nGATE within-tolerance >= 0.97: {verdict}")
+    print(f"\nGATE within-tolerance >= 0.97: {verdict}")
     print("GATE review share: requires Medo's acceptance threshold (not configured)")
 
 
