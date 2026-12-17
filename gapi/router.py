@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,10 +50,28 @@ def load_injection_words(path: str | Path = DEFAULT_INJECTION_PATH) -> tuple[str
     return tuple(sorted(words))
 
 
-# --- C5: injection matching helpers ----------------------------------------
+# --- C5/F4: injection matching helpers -------------------------------------
 _ZERO_WIDTH = set("\u200b\u200c\u200d\u2060\ufeff")
 _AR_DIACRITICS = re.compile("[\u064b-\u065f\u0670]")
+_TATWEEL = "\u0640"
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+# F4: matching-only Arabic letter folding. Applied to both the answer and the
+# phrase inside _tokens, never to grader_form or hash_form.
+#   U+0623 / U+0625 / U+0622 / U+0671 -> U+0627  (hamza/madda variants -> alef)
+#   U+0649 -> U+064A  (alef maqsura -> yeh)
+#   U+0629 -> U+0647  (teh marbuta -> heh)
+_AR_FOLD = str.maketrans({
+    "\u0623": "\u0627",
+    "\u0625": "\u0627",
+    "\u0622": "\u0627",
+    "\u0671": "\u0627",
+    "\u0649": "\u064a",
+    "\u0629": "\u0647",
+})
+
+# F4: leading conjunction prefixes an answer token may carry before a phrase token.
+_CONJ_PREFIXES = ("\u0648", "\u0641")
 
 # Forged reply lines: R<number> followed by comma/pipe, or <number>| anywhere.
 _FORGED_ITEM_RE = re.compile(r"R\d+\s*[,|]", re.IGNORECASE)
@@ -60,20 +79,33 @@ _FORGED_LINE_RE = re.compile(r"\d+\|")
 
 
 def _tokens(text: str) -> list[str]:
-    """Lowercase word tokens; zero-width chars act as word separators, Arabic
-    diacritics removed. Replacing (not deleting) keeps the surrounding words split."""
-    cleaned = "".join(" " if ch in _ZERO_WIDTH else ch for ch in text)
+    """Matching-only token view: NFKC, zero-width chars act as separators,
+    tatweel and diacritics removed, Arabic letter variants folded. Never used
+    for grader_form or hash_form."""
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(" " if ch in _ZERO_WIDTH else ch for ch in cleaned)
     cleaned = _AR_DIACRITICS.sub("", cleaned)
+    cleaned = cleaned.replace(_TATWEEL, "")
+    cleaned = cleaned.translate(_AR_FOLD)
     return [m.group(0).casefold() for m in _TOKEN_RE.finditer(cleaned)]
 
 
+def _token_matches(answer_token: str, phrase_token: str) -> bool:
+    """F4: an answer token matches a phrase token if equal, or if it is that
+    token with one leading conjunction prefix (U+0648 or U+0641)."""
+    if answer_token == phrase_token:
+        return True
+    return any(answer_token == p + phrase_token for p in _CONJ_PREFIXES)
+
+
 def _phrase_matches(tokens: list[str], phrase_tokens: list[str]) -> bool:
-    """True if phrase_tokens is a contiguous subsequence of tokens."""
+    """True if phrase_tokens is a contiguous subsequence of tokens, compared
+    per position with _token_matches."""
     n, m = len(tokens), len(phrase_tokens)
     if m == 0 or m > n:
         return False
     for i in range(n - m + 1):
-        if tokens[i:i + m] == phrase_tokens:
+        if all(_token_matches(tokens[i + j], phrase_tokens[j]) for j in range(m)):
             return True
     return False
 
