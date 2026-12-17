@@ -150,7 +150,7 @@ class OpenRouterClient:
         api_key: str,
         model: str,
         *,
-        provider_only: tuple[str, ...] = ("together",),
+        provider_only: tuple[str, ...],
         allow_fallbacks: bool = False,
         data_collection: str = "deny",
         temperature: float = 0.0,
@@ -290,6 +290,29 @@ class OpenRouterClient:
 # ------------------------------------------------------------------ ollama ----
 OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "medo-fast:latest"
+
+
+# F2: single source of truth for provider slug and model defaults.
+DEFAULT_PROVIDER_SLUG = "sail-research"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
+
+
+def resolve_provider_slug() -> str:
+    """Return the configured provider slug (env GAPI_PROVIDER_ONLY, else default)."""
+    import os
+    return os.environ.get("GAPI_PROVIDER_ONLY") or DEFAULT_PROVIDER_SLUG
+
+
+def resolve_openrouter_model(cli_arg):
+    """Resolve openrouter model: CLI arg > GAPI_MODEL > default slug."""
+    import os
+    return cli_arg or os.environ.get("GAPI_MODEL") or DEFAULT_OPENROUTER_MODEL
+
+
+def resolve_ollama_model(cli_arg):
+    """Resolve ollama model: CLI arg > GAPI_OLLAMA_MODEL > DEFAULT_OLLAMA_MODEL."""
+    import os
+    return cli_arg or os.environ.get("GAPI_OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
 
 
 def parse_ollama_usage(raw: Mapping) -> TokenUsage:

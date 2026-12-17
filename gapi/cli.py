@@ -19,7 +19,16 @@ import sys
 from pathlib import Path
 
 from .cache import InMemoryCache
-from .llm import MockClient, OllamaClient, OpenRouterClient, UsageRecorder
+from .llm import (
+    DEFAULT_PROVIDER_SLUG,
+    MockClient,
+    OllamaClient,
+    OpenRouterClient,
+    UsageRecorder,
+    resolve_ollama_model,
+    resolve_openrouter_model,
+    resolve_provider_slug,
+)
 from .pipeline import Pipeline, PipelineConfig
 from .router import RoutingConfig, load_injection_words, routing_config_from_question
 from .rubric import load_question
@@ -77,13 +86,16 @@ def make_client(args):
     if args.provider == "mock":
         return MockClient(mode=args.mock_mode), "mock", "mock"
     if args.provider == "ollama":
-        return OllamaClient(model=args.model, num_ctx=args.num_ctx), args.model, "ollama"
+        model = resolve_ollama_model(args.model)
+        return OllamaClient(model=model, num_ctx=args.num_ctx), model, "ollama"
     if args.provider == "openrouter":
         import os
         key = os.environ.get("OPENROUTER_API_KEY", "")
         if not key or key.startswith("sk-or-..."):
             raise CliError("OPENROUTER_API_KEY is unset or still the placeholder")
-        return OpenRouterClient(api_key=key, model=args.model), args.model, os.environ.get("GAPI_PROVIDER_ONLY", "sail-research")
+        slug = resolve_provider_slug()
+        model = resolve_openrouter_model(args.model)
+        return OpenRouterClient(api_key=key, model=model, provider_only=(slug,)), model, slug
     raise CliError(f"unknown provider {args.provider!r}")
 
 
@@ -129,9 +141,11 @@ def run(args: argparse.Namespace) -> int:
               file=sys.stderr)
     print(f"tokens prompt={recorder.prompt_tokens} completion={recorder.completion_tokens} "
           f"reasoning={recorder.reasoning_tokens} cached={recorder.cached_tokens}")
-    if provider != "mock":
+    if args.provider == "openrouter" and provider == DEFAULT_PROVIDER_SLUG:
         cost = cost_usd(recorder.prompt_tokens, recorder.completion_tokens, recorder.cached_tokens, SAIL_RESEARCH)
         print(f"cost_usd={cost:.6f}")
+    else:
+        print("cost_usd=n/a")
     print(f"wrote {args.out}")
     return 0
 
@@ -145,7 +159,7 @@ def main(argv=None) -> int:
     g.add_argument("--answers", required=True)
     g.add_argument("--out", required=True)
     g.add_argument("--provider", choices=["mock", "ollama", "openrouter"], default="mock")
-    g.add_argument("--model", default="medo-fast:latest")
+    g.add_argument("--model", default=None)
     g.add_argument("--num-ctx", type=int, default=8192)
     g.add_argument("--batch-size", type=int, default=20)
     g.add_argument("--mock-mode", choices=["dash", "full"], default="dash")

@@ -5,7 +5,7 @@
     python evals/smoke_t7.py --provider openrouter             # free model list
     python evals/smoke_t7.py --provider openrouter --go        # spends credit
 
-OpenRouter checks: slug exists, provider is Together, reasoning tokens 0,
+OpenRouter checks: slug exists, provider is SAIL Research, reasoning tokens 0,
 cached prompt tokens on the second identical-prefix call.
 Ollama checks: model is installed, no thinking text, context not truncated.
 Ollama exposes no cached-token counter, so that check is reported N/A.
@@ -25,7 +25,16 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from gapi.llm import DEFAULT_OLLAMA_MODEL, OllamaClient, OpenRouterClient, ollama_models, resolve_model_name  # noqa: E402
+from gapi.llm import (  # noqa: E402
+    DEFAULT_OLLAMA_MODEL,
+    OllamaClient,
+    OpenRouterClient,
+    ollama_models,
+    resolve_model_name,
+    resolve_ollama_model,
+    resolve_openrouter_model,
+    resolve_provider_slug,
+)
 from gapi.normalize import normalize                               # noqa: E402
 from gapi.prompts import PROMPT_VERSION, build_prefix              # noqa: E402
 from gapi.rubric import load_question                              # noqa: E402
@@ -61,7 +70,7 @@ def openrouter_list(slug):
     print(json.dumps({k: match[k] for k in ("id", "name", "pricing", "supported_parameters")
                       if k in match}, indent=2)[:1500])
     if "1017" not in json.dumps(match):
-        warn('no "1017" in the model object; Together revision addressing unconfirmed')
+        warn('no "1017" in the model object; SAIL Research revision unconfirmed')
     return match
 
 
@@ -73,13 +82,17 @@ def openrouter_go(slug):
     prompt = _prompt()
     print(f"--- B/C/D: two identical calls, prompt_version={PROMPT_VERSION}, {len(prompt)} chars ---")
     replies = []
-    with OpenRouterClient(api_key=key, model=slug, max_retries=2) as client:
+    with OpenRouterClient(
+        api_key=key, model=slug, provider_only=(resolve_provider_slug(),), max_retries=2
+    ) as client:
         for n in (1, 2):
             r = client.complete(prompt)
             replies.append(r)
             print(f"call {n}: provider={r.provider!r} text={r.text!r} usage={r.usage}")
     first, second = replies
-    (ok if "together" in first.provider.lower() else fail)(f"B: provider={first.provider!r}")
+    target = "".join(c for c in resolve_provider_slug() if c.isalnum()).lower()
+    got = "".join(c for c in first.provider if c.isalnum()).lower()
+    (ok if got == target else fail)(f"B: provider={first.provider!r} (expected slug with alnum {target!r})")
     if first.usage.reasoning_tokens == 0 and second.usage.reasoning_tokens == 0:
         ok("C: reasoning tokens are 0 on both calls")
     else:
@@ -129,7 +142,7 @@ def ollama_go(base_url, model, num_ctx):
         fail(f"prompt tokens {first.usage.prompt_tokens} hit num_ctx {num_ctx}; raise --num-ctx")
     else:
         ok(f"prompt tokens {first.usage.prompt_tokens} fit inside num_ctx {num_ctx}")
-    warn("accuracy from a local model is NOT the locked DeepSeek/Together target")
+    warn("accuracy from a local model is NOT the locked DeepSeek/SAIL Research target")
 
 
 def main():
@@ -142,7 +155,7 @@ def main():
     a = p.parse_args()
 
     if a.provider == "openrouter":
-        slug = a.model or os.environ.get("GAPI_MODEL", "deepseek/deepseek-v4.1-flash")
+        slug = resolve_openrouter_model(a.model)
         found = openrouter_list(slug)
         if a.go:
             if found is None:
@@ -152,7 +165,7 @@ def main():
             print("\nRe-run with --go to spend credit on B/C/D.")
         return 0
 
-    model = a.model or os.environ.get("GAPI_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    model = resolve_ollama_model(a.model)
     if not model:
         try:
             names = ollama_models(a.base_url)

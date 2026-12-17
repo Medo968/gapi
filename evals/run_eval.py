@@ -31,7 +31,16 @@ from evals.metrics import (
     per_item_stats, summarize,
 )
 from gapi.cache import InMemoryCache  # noqa: E402
-from gapi.llm import MockClient, OllamaClient, OpenRouterClient, UsageRecorder  # noqa: E402
+from gapi.llm import (  # noqa: E402
+    DEFAULT_PROVIDER_SLUG,
+    MockClient,
+    OllamaClient,
+    OpenRouterClient,
+    UsageRecorder,
+    resolve_ollama_model,
+    resolve_openrouter_model,
+    resolve_provider_slug,
+)
 from gapi.pipeline import Pipeline, PipelineConfig  # noqa: E402
 from gapi.router import RoutingConfig, load_injection_words, routing_config_from_question  # noqa: E402
 from gapi.rubric import load_question  # noqa: E402
@@ -48,12 +57,14 @@ def _client(args):
     if args.mock:
         return MockClient(mode=args.mock_mode), "mock", "mock"
     if args.provider == "ollama":
-        return OllamaClient(model=args.model, num_ctx=args.num_ctx), args.model, "ollama"
+        model = resolve_ollama_model(args.model); return OllamaClient(model=model, num_ctx=args.num_ctx), model, "ollama"
     import os
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not key or key.startswith("sk-or-..."):
         raise SystemExit("OPENROUTER_API_KEY is unset or still the placeholder")
-    return OpenRouterClient(api_key=key, model=args.model), args.model, os.environ.get("GAPI_PROVIDER_ONLY", "sail-research")
+    slug = resolve_provider_slug()
+    model = resolve_openrouter_model(args.model)
+    return OpenRouterClient(api_key=key, model=model, provider_only=(slug,)), model, slug
 
 
 def _pipeline(question, args, batch_size):
@@ -235,7 +246,7 @@ def run_gold(question, args):
     print("\n--- tokens and cost per 1,000 answers ---")
     if args.mock:
         print("N/A   mock client reports no token usage")
-    else:
+    elif args.provider == "openrouter" and resolve_provider_slug() == DEFAULT_PROVIDER_SLUG:
         for size, rec in sorted(recorders_by_size.items()):
             out = cost_per_1000(
                 prompt_tokens=rec.prompt_tokens,
@@ -246,6 +257,8 @@ def run_gold(question, args):
             print(f"batch={size}: prompt/1000={out['prompt_tokens_per_1000']} "
                   f"completion/1000={out['completion_tokens_per_1000']} "
                   f"cost/1000={out['cost_per_1000']:.6f} USD")
+    else:
+        print("cost/1000=n/a   cost formula is only valid for openrouter with sail-research")
 
     overall = summarize(pairs, tolerance)
     verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
@@ -260,7 +273,7 @@ def main():
     p.add_argument("--split", choices=["dev", "test"], default="dev")
     p.add_argument("--tolerance", type=float, default=None)
     p.add_argument("--provider", choices=["ollama", "openrouter"], default="ollama")
-    p.add_argument("--model", default="medo-fast:latest")
+    p.add_argument("--model", default=None)
     p.add_argument("--num-ctx", type=int, default=8192)
     p.add_argument("--mock", action="store_true")
     p.add_argument("--mock-mode", choices=["dash", "full"], default="dash")

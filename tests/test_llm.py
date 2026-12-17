@@ -64,6 +64,7 @@ def _make(handler, max_retries=4):
     client = OpenRouterClient(
         api_key="sk-test",
         model=MODEL,
+        provider_only=("sail-research",),
         transport=httpx.MockTransport(wrap),
         sleep=lambda s: sleeps.append(s),
         max_retries=max_retries,
@@ -134,7 +135,7 @@ def test_request_body_pins_provider_and_settings(no_jitter):
     assert data["temperature"] == 0
     assert data["messages"] == [{"role": "user", "content": "the prompt"}]
     assert data["provider"] == {
-        "only": ["together"],
+        "only": ["sail-research"],
         "allow_fallbacks": False,
         "data_collection": "deny",
     }
@@ -157,7 +158,7 @@ def test_authorization_header_uses_bearer(no_jitter):
 
 def test_api_key_is_required():
     with pytest.raises(ValueError, match="key"):
-        OpenRouterClient(api_key="", model=MODEL)
+        OpenRouterClient(api_key="", model=MODEL, provider_only=("sail-research",))
 
 
 # --------------------------------------------------------------------- usage --
