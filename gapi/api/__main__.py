@@ -1,0 +1,77 @@
+"""Phase 2 task 13 - API entry point (python -m gapi.api).
+
+Reads Settings from env, builds the FastAPI app around a SqliteStore with
+migrations applied, wires WAL + auth + metrics, and starts uvicorn.
+
+    python -m gapi.api                       # defaults: 127.0.0.1:8000
+    GAPI_PORT=9000 python -m gapi.api        # env override
+    python -m gapi.api --log-level DEBUG
+
+No model calls happen in this process: ingest only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+
+import uvicorn
+from fastapi import FastAPI
+
+from ..config import ConfigError, Settings
+from ..observability import Metrics, configure_logging
+from ..store import SqliteStore, apply_migrations
+from . import create_app
+
+
+def build_app(settings: Settings) -> FastAPI:
+    """Build the FastAPI app from Settings.
+
+    Applies migrations on the SQLite store, wires the WAL (if wal_root is
+    set), the bearer-token middleware (only when require_auth is true), and
+    the /metrics endpoint. Attaches store/metrics/settings to app.state so
+    tests and shutdown can reach them.
+    """
+    store = SqliteStore(settings.store_path)
+    apply_migrations(store.conn)
+    metrics = Metrics()
+    app = create_app(
+        store,
+        wal_root=settings.wal_root,
+        api_token=settings.api_token if settings.require_auth else None,
+        metrics=metrics,
+    )
+    app.state.store = store
+    app.state.metrics = metrics
+    app.state.settings = settings
+    return app
+
+
+def main(argv=None, env=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="gapi.api", description="GAPI ingest API (Phase 2)",
+    )
+    parser.add_argument("--log-level", default="INFO",
+                        help="logging level name (default INFO)")
+    args = parser.parse_args(argv)
+
+    level = getattr(logging, args.log_level.upper(), logging.INFO)
+    configure_logging(level=level)
+
+    try:
+        settings = Settings.from_env(env)
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    app = build_app(settings)
+    try:
+        uvicorn.run(app, host=settings.host, port=settings.port)
+    finally:
+        app.state.store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
