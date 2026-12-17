@@ -48,6 +48,7 @@ class Settings:
     interval_s: float
     host: str
     port: int
+    provider_only: str
     api_token: str | None
     require_auth: bool
 
@@ -93,6 +94,11 @@ class Settings:
 
         host = env.get("GAPI_HOST") or "127.0.0.1"
 
+        # provider_only is passed to OpenRouterClient by the worker. Kept in
+        # Settings so the CLI and the worker use the same value. The env var
+        # name matches llm.resolve_provider_slug().
+        provider_only = env.get("GAPI_PROVIDER_ONLY") or "modelrun"
+
         port = _int_env(env, "GAPI_PORT", 8000)
         if not 1 <= port <= 65535:
             raise ConfigError(f"port must be 1..65535, got {port}")
@@ -114,6 +120,7 @@ class Settings:
             interval_s=interval_s,
             host=host,
             port=port,
+            provider_only=provider_only,
             api_token=api_token,
             require_auth=require_auth,
         )

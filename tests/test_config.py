@@ -143,3 +143,14 @@ def test_batch_size_boundary_19_rejected():
 def test_batch_size_boundary_20_accepted():
     s = Settings.from_env({"GAPI_BATCH_SIZE": "20"})
     assert s.batch_size == 20
+
+
+# ---- provider_only (added for worker's build_client) ----
+def test_provider_only_default():
+    s = Settings.from_env({})
+    assert s.provider_only == "modelrun"
+
+
+def test_provider_only_from_env():
+    s = Settings.from_env({"GAPI_PROVIDER_ONLY": "sail-research"})
+    assert s.provider_only == "sail-research"
