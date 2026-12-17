@@ -22,5 +22,7 @@ No API server, queue, Redis, Postgres, Docker, UI or tenancy (those are phases 2
 
 ## Status
 
-T0-T8 done (658 passed). C1-C3 done. C4 delivered, awaiting a real pytest -q run.
-T7b BLOCKED (no key). C5-C9 not started.
+T0-T8 done. C1-C8 done. F1-F7 done. G1-G6 not started.
+Test suite (offline): 741 passed, 1 xfailed.
+C9 (live smoke) blocked: no key in the repo, spending requires Medo.
+No accuracy claim is possible: the repo ships no real teacher gold set.

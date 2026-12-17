@@ -7,7 +7,7 @@
 Answers JSONL: {"submission_id", "student_id", "answer"}
 Grades JSONL: one Grade per line, same order as the input.
 
-student_id is written to the output and NEVER enters the prompt (T5). A mock run
+student_id is NOT in the Grade output (Grade has no student_id field) and NEVER enters the prompt (T5). A mock run
 is labelled on stderr; its grades are plumbing evidence, not accuracy evidence.
 """
 
