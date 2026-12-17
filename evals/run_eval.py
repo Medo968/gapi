@@ -32,7 +32,6 @@ from evals.metrics import (
 )
 from gapi.cache import InMemoryCache  # noqa: E402
 from gapi.llm import (  # noqa: E402
-    DEFAULT_PROVIDER_SLUG,
     LLMFatalError,
     MockClient,
     OllamaClient,
@@ -47,7 +46,7 @@ from gapi.router import RoutingConfig, load_injection_words, routing_config_from
 from gapi.rubric import load_question  # noqa: E402
 from gapi.scoring import score_items  # noqa: E402
 from gapi.schema import Question, Submission  # noqa: E402
-from gapi.pricing import SAIL_RESEARCH  # noqa: E402
+from gapi.pricing import pricing_for_provider  # noqa: E402
 import os
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,18 +389,18 @@ def run_gold(questions, args):
     print("\n--- tokens and cost per 1,000 answers ---")
     if args.mock:
         print("N/A   mock client reports no token usage")
-    elif args.provider == "openrouter" and resolve_provider_slug() == DEFAULT_PROVIDER_SLUG:
+    elif args.provider == "openrouter" and pricing_for_provider(resolve_provider_slug()) is not None:
         for size in accepted:
             prompt = sum(r.prompt_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
             comp = sum(r.completion_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
             cached = sum(r.cached_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
             out = cost_per_1000(prompt_tokens=prompt, completion_tokens=comp,
-                                cached_tokens=cached, n=len(rows), pricing=SAIL_RESEARCH)
+                                cached_tokens=cached, n=len(rows), pricing=pricing_for_provider(resolve_provider_slug()))
             print(f"batch={size}: prompt/1000={out['prompt_tokens_per_1000']} "
                   f"completion/1000={out['completion_tokens_per_1000']} "
                   f"cost/1000={out['cost_per_1000']:.6f} USD")
     else:
-        print("cost/1000=n/a   cost formula is only valid for openrouter with sail-research")
+        print("cost/1000=n/a   cost formula is only valid for openrouter with a known provider slug")
 
     # Overall (pooled across all questions, primary batch size)
     overall_by_q = {qid: pairs_by_size_by_q.get((primary, qid), []) for qid in questions}

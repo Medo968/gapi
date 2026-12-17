@@ -362,8 +362,8 @@ DEFAULT_OLLAMA_MODEL = "medo-fast:latest"
 
 
 # F2: single source of truth for provider slug and model defaults.
-DEFAULT_PROVIDER_SLUG = "sail-research"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
+DEFAULT_PROVIDER_SLUG = "modelrun"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 
 def resolve_provider_slug() -> str:

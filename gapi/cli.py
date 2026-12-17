@@ -20,7 +20,6 @@ from pathlib import Path
 
 from .cache import InMemoryCache
 from .llm import (
-    DEFAULT_PROVIDER_SLUG,
     LLMFatalError,
     MockClient,
     OllamaClient,
@@ -34,7 +33,7 @@ from .pipeline import Pipeline, PipelineConfig
 from .router import RoutingConfig, load_injection_words, routing_config_from_question
 from .rubric import load_question
 from .schema import Submission
-from .pricing import SAIL_RESEARCH, cost_usd
+from .pricing import cost_usd, pricing_for_provider
 import os
 
 
@@ -170,8 +169,8 @@ def run(args: argparse.Namespace) -> int:
               file=sys.stderr)
     print(f"tokens prompt={recorder.prompt_tokens} completion={recorder.completion_tokens} "
           f"reasoning={recorder.reasoning_tokens} cached={recorder.cached_tokens}")
-    if args.provider == "openrouter" and provider == DEFAULT_PROVIDER_SLUG:
-        cost = cost_usd(recorder.prompt_tokens, recorder.completion_tokens, recorder.cached_tokens, SAIL_RESEARCH)
+    if args.provider == "openrouter" and pricing_for_provider(provider) is not None:
+        cost = cost_usd(recorder.prompt_tokens, recorder.completion_tokens, recorder.cached_tokens, pricing_for_provider(provider))
         print(f"cost_usd={cost:.6f}")
     else:
         print("cost_usd=n/a")

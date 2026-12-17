@@ -86,7 +86,7 @@ def test_provider_openrouter_uses_default_openrouter_model():
         "GAPI_PROVIDER": "openrouter",
         "OPENROUTER_API_KEY": "sk-real-key",
     })
-    assert s.model == "deepseek/deepseek-v4.1-flash"
+    assert s.model == "deepseek/deepseek-v4.1-flash-1214"
     assert s.openrouter_key == "sk-real-key"
 
 

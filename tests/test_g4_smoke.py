@@ -18,8 +18,8 @@ from gapi.llm import LLMReply, TokenUsage
 
 pytestmark = pytest.mark.synthetic
 
-SLUG = "deepseek/deepseek-v4.1-flash"
-PROVIDER = "sail-research"
+SLUG = "deepseek/deepseek-v4.1-flash-1214"
+PROVIDER = "modelrun"
 
 
 def _fake_get_ok(slug=SLUG):
@@ -28,7 +28,7 @@ def _fake_get_ok(slug=SLUG):
             def json(self):
                 return {"data": [{
                     "id": slug, "name": "x", "pricing": {},
-                    "supported_parameters": [], "revision": "1017",
+                    "supported_parameters": [], "revision": "1214",
                 }]}
         return R()
     return fake_get

@@ -77,14 +77,14 @@ def test_cli_body_uses_default_slug(bodies, tmp_path, monkeypatch):
     monkeypatch.delenv("GAPI_PROVIDER_ONLY", raising=False)
     assert _cli_run(tmp_path) == 0
     assert bodies, "no request was sent"
-    assert bodies[0]["provider"]["only"] == ["sail-research"]
+    assert bodies[0]["provider"]["only"] == ["modelrun"]
 
 
 def test_eval_body_uses_default_slug(bodies, monkeypatch):
     monkeypatch.delenv("GAPI_PROVIDER_ONLY", raising=False)
     _eval_run(monkeypatch)
     assert bodies, "no request was sent"
-    assert bodies[0]["provider"]["only"] == ["sail-research"]
+    assert bodies[0]["provider"]["only"] == ["modelrun"]
 
 
 def test_cli_body_honours_env_slug(bodies, tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_cli_openrouter_model_default(bodies, tmp_path, monkeypatch):
     monkeypatch.delenv("GAPI_MODEL", raising=False)
     monkeypatch.delenv("GAPI_PROVIDER_ONLY", raising=False)
     assert _cli_run(tmp_path) == 0
-    assert bodies[0]["model"] == "deepseek/deepseek-v4.1-flash"
+    assert bodies[0]["model"] == "deepseek/deepseek-v4.1-flash-1214"
 
 
 def test_cli_openrouter_model_from_env(bodies, tmp_path, monkeypatch):
@@ -122,7 +122,7 @@ def test_cli_openrouter_model_from_env(bodies, tmp_path, monkeypatch):
 def test_eval_openrouter_model_default(bodies, monkeypatch):
     monkeypatch.delenv("GAPI_MODEL", raising=False)
     _eval_run(monkeypatch)
-    assert bodies[0]["model"] == "deepseek/deepseek-v4.1-flash"
+    assert bodies[0]["model"] == "deepseek/deepseek-v4.1-flash-1214"
 
 
 def test_provider_only_is_required():

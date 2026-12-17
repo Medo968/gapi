@@ -15,10 +15,10 @@ Read this before you spend credit. Every command below was checked against
 PowerShell:
 
     $env:OPENROUTER_API_KEY = "sk-or-..."
-    $env:GAPI_PROVIDER_ONLY  = "sail-research"
-    $env:GAPI_MODEL          = "deepseek/deepseek-v4.1-flash"
+    $env:GAPI_PROVIDER_ONLY  = "modelrun"
+    $env:GAPI_MODEL          = "deepseek/deepseek-v4.1-flash-1214"
 
-`GAPI_PROVIDER_ONLY` defaults to `sail-research` if unset. Do not change it
+`GAPI_PROVIDER_ONLY` defaults to `modelrun` if unset. Do not change it
 without Medo's sign-off ? pinning to a different provider changes model
 behaviour and pricing.
 
@@ -26,13 +26,12 @@ behaviour and pricing.
 
     .\.venv\Scripts\python.exe evals\smoke_t7.py --provider openrouter
 
-This calls GET https://openrouter.ai/api/v1/models only, and prints the SAIL
-Research slug plus the pricing and supported-parameters block. It spends
+This calls GET https://openrouter.ai/api/v1/models only, and prints the ModelRun slug plus the pricing and supported-parameters block. It spends
 nothing. Check:
 
 - slug found
 - pricing matches what Medo confirmed
-- "1017" appears in the model object (if not, WARN is printed ? confirm the
+- "1214" appears in the model object (if not, WARN is printed ? confirm the
   revision before spending)
 
 ## Step 3 ? one paid probe (two short calls)
@@ -41,7 +40,7 @@ nothing. Check:
 
 This sends two identical prompts to the pinned provider. It spends a small
 amount of credit (roughly 2x the input-token price for the prompt prefix).
-Checks: provider is SAIL Research, reasoning tokens are 0 on both calls,
+Checks: provider is ModelRun, reasoning tokens are 0 on both calls,
 cached prompt tokens appear on call 2. FAIL lines mean stop; do not proceed
 to a bigger run.
 
@@ -91,7 +90,7 @@ gold set (`--certify-real-teacher-gold`), which the repo does not ship.
 
 Whatever happens, note the model returned by the provider, the exact provider
 slug, the cost printed, and whether `data_collection: "deny"` was accepted.
-These four facts are the only way to confirm the SAIL Research assumptions.
+These four facts are the only way to confirm the ModelRun assumptions.
 
 ## What NOT to do
 

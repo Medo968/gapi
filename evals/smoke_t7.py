@@ -88,8 +88,8 @@ def openrouter_list(slug):
     ok(f"slug found: {slug}")
     print(json.dumps({k: match[k] for k in ("id", "name", "pricing", "supported_parameters")
                       if k in match}, indent=2)[:1500])
-    if "1017" not in json.dumps(match):
-        warn('no "1017" in the model object; SAIL Research revision unconfirmed')
+    if "1214" not in json.dumps(match):
+        warn('no "1214" in the model object; ModelRun revision unconfirmed')
     return match
 
 
