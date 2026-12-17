@@ -84,6 +84,7 @@ class CalibrationAnswer(_Contract):
 class Question(_Contract):
     exam_id: NonEmptyText
     question_id: NonEmptyText
+    subject: NonEmptyText | None = None
     lang: Lang
     text: NonEmptyText
     rubric_version: NonEmptyText
@@ -105,7 +106,7 @@ class Question(_Contract):
             raise ValueError("pass_mark_distance requires pass_mark to be set")
         return self
 
-    @field_validator("exam_id", "question_id", "text", "rubric_version")
+    @field_validator("exam_id", "question_id", "subject", "text", "rubric_version")
     @classmethod
     def _text_not_blank(cls, v):
         return _not_blank(v)

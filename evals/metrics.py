@@ -154,7 +154,11 @@ def validate_gold_row(row: dict, question: Question, lineno: int) -> dict:
     return out
 
 
-def load_gold(path: str | Path, question: Question) -> list[dict]:
+def load_gold_multi(path: str | Path, questions_by_id: dict) -> list[dict]:
+    """G5: load gold rows for any question in questions_by_id (dict qid -> Question).
+
+    Rows are matched by question_id. An unknown question_id is a GoldError.
+    """
     rows: list[dict] = []
     for lineno, line in enumerate(Path(path).read_text("utf-8-sig").splitlines(), start=1):
         if not line.strip():
@@ -163,8 +167,17 @@ def load_gold(path: str | Path, question: Question) -> list[dict]:
             raw = json.loads(line)
         except json.JSONDecodeError as exc:
             raise GoldError(f"line {lineno}: invalid JSON: {exc}") from exc
-        rows.append(validate_gold_row(raw, question, lineno))
+        if not isinstance(raw, dict):
+            raise GoldError(f"line {lineno}: expected a JSON object")
+        qid = raw.get("question_id")
+        if qid not in questions_by_id:
+            raise GoldError(f"line {lineno}: unknown question_id {qid!r}")
+        rows.append(validate_gold_row(raw, questions_by_id[qid], lineno))
     return rows
+
+
+def load_gold(path: str | Path, question: Question) -> list[dict]:
+    return load_gold_multi(path, {question.question_id: question})
 
 
 # -------------------------------------------------------------- injection ----

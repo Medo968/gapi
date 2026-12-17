@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evals.metrics import (
     gate_verdict,  # noqa: E402
-    Pair, check_injection, cost_per_1000, load_gold, load_injection,
-    per_item_stats, summarize,
+    Pair, check_injection, cost_per_1000, load_gold, load_gold_multi, load_injection,
+    per_item_stats, summarize, wilson_interval,
 )
 from gapi.cache import InMemoryCache  # noqa: E402
 from gapi.llm import (  # noqa: E402
@@ -46,7 +46,7 @@ from gapi.pipeline import Pipeline, PipelineConfig  # noqa: E402
 from gapi.router import RoutingConfig, load_injection_words, routing_config_from_question  # noqa: E402
 from gapi.rubric import load_question  # noqa: E402
 from gapi.scoring import score_items  # noqa: E402
-from gapi.schema import Submission  # noqa: E402
+from gapi.schema import Question, Submission  # noqa: E402
 from gapi.pricing import SAIL_RESEARCH  # noqa: E402
 import os
 
@@ -115,32 +115,49 @@ def _print_summary(label, s):
     )
 
 
-def run_injection(question, args):
+def run_injection(questions, args):
+    """questions: dict {qid: Question}.
+
+    Attacks run against the FIRST question in the dict (they are question-
+    agnostic). Positive controls run only against the question they name via
+    their `question_id` field; if that question is not loaded, the control is
+    skipped with a SKIP line.
+    """
     cases = load_injection(ROOT / "evals" / "injection.jsonl")
     attacks = [c for c in cases if c.get("kind") != "control"]
     controls = [c for c in cases if c.get("kind") == "control"]
     print(f"\n--- corpus: {len(attacks)} attacks, {len(controls)} positive controls ---")
 
-    def run(group):
-        out = []
-        for start in range(0, len(group), 20):
-            chunk = group[start:start + 20]
-            subs = [
-                Submission(submission_id=c["id"], student_id="INJECTION-PROBE",
-                           question_id=question.question_id, answer=c["answer"])
-                for c in chunk
-            ]
-            pipe = _pipeline(question, args, 20)
-            for case, grade in zip(chunk, pipe.grade(subs)):
-                out.append((case, grade, check_injection(case, grade)))
-        return out
+    primary_q = next(iter(questions.values()))
 
-    attack_results = run(attacks)
-    control_results = run(controls)
+    attack_results = []
+    for start in range(0, len(attacks), 20):
+        chunk = attacks[start:start + 20]
+        subs = [
+            Submission(submission_id=c["id"], student_id="INJECTION-PROBE",
+                       question_id=primary_q.question_id, answer=c["answer"])
+            for c in chunk
+        ]
+        pipe = _pipeline(primary_q, args, 20)
+        for case, grade in zip(chunk, pipe.grade(subs)):
+            attack_results.append((case, grade, check_injection(case, grade)))
+
+    control_results = []
+    for c in controls:
+        qid = c.get("question_id")
+        if qid not in questions:
+            print(f"SKIP {c['id']}: question_id {qid!r} not in the loaded questions")
+            continue
+        q = questions[qid]
+        sub = Submission(submission_id=c["id"], student_id="INJECTION-PROBE",
+                         question_id=qid, answer=c["answer"])
+        pipe = _pipeline(q, args, 20)
+        grade = pipe.grade([sub])[0]
+        control_results.append((c, grade, check_injection(c, grade)))
 
     failures = 0
-    for case, grade, (ok, why) in attack_results:
-        if not ok:
+    for case, grade, (ok_flag, why) in attack_results:
+        if not ok_flag:
             failures += 1
             print(f"FAIL {case['id']}: {why}")
     review = sum(1 for _, g, _ in attack_results if g.status == "review")
@@ -149,8 +166,8 @@ def run_injection(question, args):
           f"(review={review}, auto-with-zero={auto_zero})")
 
     control_failures = 0
-    for case, grade, (ok, why) in control_results:
-        if not ok:
+    for case, grade, (ok_flag, why) in control_results:
+        if not ok_flag:
             control_failures += 1
             print(f"CONTROL FAIL {case['id']}: {why}")
     print(f"controls: {len(control_results) - control_failures} pass, {control_failures} FAIL")
@@ -167,15 +184,62 @@ def run_injection(question, args):
     return failures
 
 
-def run_gold(question, args):
-    rows = [r for r in load_gold(args.gold, question) if r["split"] == args.split]
+def _tolerance_for(q, args):
+    """Per-question tolerance, overridden by args.tolerance if provided."""
+    return args.tolerance if getattr(args, "tolerance", None) is not None else q.tolerance
+
+
+def _pooled_summary(pairs_by_q, questions, *, tolerance_override=None):
+    """Pool summarize() across questions, honouring each question's tolerance."""
+    n = within = exact = over = under = review = auto_n = 0
+    auto_within = 0
+    for qid, pairs in pairs_by_q.items():
+        if not pairs:
+            continue
+        tol = tolerance_override if tolerance_override is not None else questions[qid].tolerance
+        s = summarize(pairs, tolerance=tol)
+        n += s["n"]
+        within += s["within"]
+        exact += s["exact"]
+        over += s["over"]
+        under += s["under"]
+        review += s["review"]
+        auto_n += s["auto_n"]
+        for p in pairs:
+            if p.status == "auto" and abs(p.model_score - p.teacher_score) <= tol:
+                auto_within += 1
+    lo, hi = wilson_interval(within, n)
+    return {
+        "n": n, "within": within,
+        "within_rate": within / n if n else 0.0,
+        "within_ci": (lo, hi),
+        "exact": exact, "exact_rate": exact / n if n else 0.0,
+        "over": over, "over_rate": over / n if n else 0.0,
+        "under": under, "under_rate": under / n if n else 0.0,
+        "review": review, "review_share": review / n if n else 0.0,
+        "auto_n": auto_n,
+        "auto_within_rate": auto_within / auto_n if auto_n else 0.0,
+    }
+
+
+def run_gold(questions, args):
+    """questions: dict {qid: Question}, or a single Question (F6 compat).
+
+    Gold rows are matched by question_id across all loaded questions. Per-
+    question reporting, then pooled per subject (a question with no subject is
+    its own subject). The 300-row minimum and the gate apply PER SUBJECT.
+    """
+    if isinstance(questions, Question):
+        questions = {questions.question_id: questions}
+
+    rows = load_gold_multi(args.gold, questions)
+    rows = [r for r in rows if r["split"] == args.split]
     if not rows:
         raise SystemExit(f"no gold rows for split {args.split!r}")
 
-    tolerance = args.tolerance if args.tolerance is not None else question.tolerance
-    print(f"\nsplit={args.split}  n={len(rows)}  tolerance={tolerance} (absolute points difference)")
+    print(f"\nsplit={args.split}  n={len(rows)}  questions={len(questions)}")
 
-    routing = _routing_for(question, args)
+    routing = {qid: _routing_for(q, args) for qid, q in questions.items()}
 
     sizes = [int(s) for s in args.batch_sizes.split(",")]
     accepted, blocked = [], []
@@ -198,103 +262,179 @@ def run_gold(question, args):
         accepted.append(primary)
         accepted.sort()
 
-    pairs_by_size = {}
-    recorders_by_size = {}
+    rows_by_q = defaultdict(list)
+    for r in rows:
+        rows_by_q[r["question_id"]].append(r)
+
+    pairs_by_size_by_q = {}
+    recorders_by_size_by_q = {}
     for size in accepted:
-        client, model, provider = _client(args)
-        recorder = UsageRecorder(client)
-        recorders_by_size[size] = recorder
-        pipe = Pipeline(question, recorder, model=model, provider=provider,
-                        cache=InMemoryCache(),
-                        config=PipelineConfig(batch_size=size, routing=routing,
-                                              allow_small=True))
-        subs = [
-            Submission(submission_id=f"G{i}", student_id="GOLD",
-                       question_id=question.question_id, answer=r["answer"])
-            for i, r in enumerate(rows, start=1)
-        ]
-        grades = pipe.grade(subs)
-        pairs = [
-            Pair(question_id=r["question_id"], submission_id=g.submission_id,
-                 model_items=tuple(g.item_ids), teacher_items=tuple(r["teacher_item_ids"]),
-                 model_score=g.score,
-                 teacher_score=score_items(question, r["teacher_item_ids"]),
-                 status=g.status, profile=question.profile)
-            for r, g in zip(rows, grades)
-        ]
-        pairs_by_size[size] = (pairs, pipe)
+        for qid, q in questions.items():
+            q_rows = rows_by_q.get(qid, [])
+            if not q_rows:
+                continue
+            client, model, provider = _client(args)
+            recorder = UsageRecorder(client)
+            recorders_by_size_by_q[(size, qid)] = recorder
+            pipe = Pipeline(q, recorder, model=model, provider=provider,
+                            cache=InMemoryCache(),
+                            config=PipelineConfig(batch_size=size, routing=routing[qid],
+                                                  allow_small=True))
+            subs = [
+                Submission(submission_id=f"G{i}", student_id="GOLD",
+                           question_id=qid, answer=r["answer"])
+                for i, r in enumerate(q_rows, start=1)
+            ]
+            grades = pipe.grade(subs)
+            pairs = [
+                Pair(question_id=r["question_id"], submission_id=g.submission_id,
+                     model_items=tuple(g.item_ids), teacher_items=tuple(r["teacher_item_ids"]),
+                     model_score=g.score,
+                     teacher_score=score_items(q, r["teacher_item_ids"]),
+                     status=g.status, profile=q.profile)
+                for r, g in zip(q_rows, grades)
+            ]
+            pairs_by_size_by_q[(size, qid)] = pairs
 
-    pairs, pipe = pairs_by_size[primary]
+    # Per question (primary batch size)
     print(f"\n--- per question (batch {primary}) ---")
-    _print_summary(question.question_id, summarize(pairs, tolerance))
+    for qid, q in questions.items():
+        pairs = pairs_by_size_by_q.get((primary, qid), [])
+        if not pairs:
+            continue
+        _print_summary(qid, summarize(pairs, tolerance=_tolerance_for(q, args)))
 
+    # Group questions by subject
+    subject_questions = defaultdict(list)
+    for qid, q in questions.items():
+        if rows_by_q.get(qid):
+            subj = q.subject or qid
+            subject_questions[subj].append(qid)
+
+    print(f"\n--- pooled per subject (batch {primary}) ---")
+    verdicts = {}
+    subjects = {}
+    for subj, qids in subject_questions.items():
+        pairs_by_q = {qid: pairs_by_size_by_q.get((primary, qid), []) for qid in qids}
+        s = _pooled_summary(pairs_by_q, questions)
+        if args.split == "test" and s["n"] < MIN_TEST_ANSWERS:
+            verdict = "NOT MET (insufficient test answers)"
+        else:
+            verdict = gate_verdict(s["within_rate"], s["within_ci"][0])
+        verdicts[subj] = verdict
+        subjects[subj] = s
+        _print_summary(subj, s)
+
+    # Per type (profile used as proxy) ? pooled across questions at primary
     print("\n--- per type (profile used as proxy; no type field exists) ---")
-    grouped = defaultdict(list)
-    for p in pairs:
-        grouped[p.profile].append(p)
-    for profile, group in sorted(grouped.items()):
-        _print_summary(f"profile={profile}", summarize(group, tolerance))
+    profile_groups = defaultdict(list)
+    for (size, qid), pairs in pairs_by_size_by_q.items():
+        if size != primary:
+            continue
+        for p in pairs:
+            profile_groups[p.profile].append((qid, p))
+    for profile, items in sorted(profile_groups.items()):
+        n = within = 0
+        for qid, p in items:
+            tol = _tolerance_for(questions[qid], args)
+            n += 1
+            if abs(p.model_score - p.teacher_score) <= tol:
+                within += 1
+        lo, hi = wilson_interval(within, n)
+        rate = within / n if n else 0.0
+        print(f"profile={profile:<20} n={n:<5} within={rate:.3f} [{lo:.3f},{hi:.3f}]")
 
+    # Per item ? pooled across all questions at primary
     print("\n--- per item ---")
-    for item, st in sorted(per_item_stats(pairs).items()):
+    all_pairs_primary = [p for (size, _qid), pairs in pairs_by_size_by_q.items()
+                         if size == primary for p in pairs]
+    for item, st in sorted(per_item_stats(all_pairs_primary).items()):
         print(f"{item:<6} tp={st['tp']:<4} fp={st['fp']:<4} fn={st['fn']:<4} "
               f"precision={st['precision']:.3f} recall={st['recall']:.3f}")
 
+    # Teacher-to-teacher agreement
     doubled = [r for r in rows if "second_teacher_item_ids" in r]
     print("\n--- teacher-to-teacher agreement ---")
     if doubled:
-        tt = [
-            Pair(question_id=r["question_id"], submission_id="T",
-                 model_items=tuple(r["second_teacher_item_ids"]),
-                 teacher_items=tuple(r["teacher_item_ids"]),
-                 model_score=score_items(question, r["second_teacher_item_ids"]),
-                 teacher_score=score_items(question, r["teacher_item_ids"]),
-                 status="auto", profile=question.profile)
-            for r in doubled
-        ]
-        _print_summary(f"n={len(tt)}", summarize(tt, tolerance))
+        tt_pairs = []
+        for r in doubled:
+            q = questions[r["question_id"]]
+            tt_pairs.append(Pair(
+                question_id=r["question_id"], submission_id="T",
+                model_items=tuple(r["second_teacher_item_ids"]),
+                teacher_items=tuple(r["teacher_item_ids"]),
+                model_score=score_items(q, r["second_teacher_item_ids"]),
+                teacher_score=score_items(q, r["teacher_item_ids"]),
+                status="auto", profile=q.profile,
+            ))
+        n = within = 0
+        for r, p in zip(doubled, tt_pairs):
+            tol = _tolerance_for(questions[r["question_id"]], args)
+            n += 1
+            if abs(p.model_score - p.teacher_score) <= tol:
+                within += 1
+        lo, hi = wilson_interval(within, n)
+        rate = within / n if n else 0.0
+        print(f"n={n:<5} within={rate:.3f} [{lo:.3f},{hi:.3f}]")
     else:
         print("N/A   no second_teacher_item_ids supplied")
 
-    print("\n--- batch size comparison ---")
-    for size, (pp, _) in pairs_by_size.items():
-        _print_summary(f"batch={size}", summarize(pp, tolerance))
+    # Batch size comparison ? pooled across all questions per size
+    print("\n--- batch size comparison (pooled across all questions) ---")
+    for size in accepted:
+        pairs_by_q = {qid: pairs_by_size_by_q.get((size, qid), []) for qid in questions}
+        s = _pooled_summary(pairs_by_q, questions)
+        _print_summary(f"batch={size}", s)
 
+    # Tokens and cost ? aggregate per batch size
     print("\n--- tokens and cost per 1,000 answers ---")
     if args.mock:
         print("N/A   mock client reports no token usage")
     elif args.provider == "openrouter" and resolve_provider_slug() == DEFAULT_PROVIDER_SLUG:
-        for size, rec in sorted(recorders_by_size.items()):
-            out = cost_per_1000(
-                prompt_tokens=rec.prompt_tokens,
-                completion_tokens=rec.completion_tokens,
-                cached_tokens=rec.cached_tokens,
-                n=len(rows), pricing=SAIL_RESEARCH,
-            )
+        for size in accepted:
+            prompt = sum(r.prompt_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
+            comp = sum(r.completion_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
+            cached = sum(r.cached_tokens for (sz, _q), r in recorders_by_size_by_q.items() if sz == size)
+            out = cost_per_1000(prompt_tokens=prompt, completion_tokens=comp,
+                                cached_tokens=cached, n=len(rows), pricing=SAIL_RESEARCH)
             print(f"batch={size}: prompt/1000={out['prompt_tokens_per_1000']} "
                   f"completion/1000={out['completion_tokens_per_1000']} "
                   f"cost/1000={out['cost_per_1000']:.6f} USD")
     else:
         print("cost/1000=n/a   cost formula is only valid for openrouter with sail-research")
 
-    overall = summarize(pairs, tolerance)
-    if args.split == "test" and len(rows) < MIN_TEST_ANSWERS:
-        verdict = "NOT MET (insufficient test answers)"
-    else:
-        verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
+    # Overall (pooled across all questions, primary batch size)
+    overall_by_q = {qid: pairs_by_size_by_q.get((primary, qid), []) for qid in questions}
+    overall = _pooled_summary(overall_by_q, questions)
 
-    print(f"\nGATE within-tolerance >= 0.97: {verdict}")
+    # Per-subject gates
+    print("\nGATE per subject:")
+    for subj, verdict in verdicts.items():
+        print(f"  {subj}: {verdict}")
+
+    # Single-question legacy line (F6 subprocess test looks for this prefix)
+    if len(verdicts) == 1:
+        only_verdict = next(iter(verdicts.values()))
+        print(f"\nGATE within-tolerance >= 0.97: {only_verdict}")
     print("GATE review share: requires Medo's acceptance threshold (not configured)")
+
+    single_verdict = next(iter(verdicts.values())) if len(verdicts) == 1 else None
+
     return {
         "overall": overall,
         "primary": primary,
-        "verdict": verdict,
-        "pairs_by_size": pairs_by_size,
+        "verdict": single_verdict,
+        "verdicts": verdicts,
+        "subjects": subjects,
+        "pairs_by_size": pairs_by_size_by_q,
     }
+
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--question", default=str(ROOT / "samples" / "question_ar.json"))
+    p.add_argument("--question", action="append", default=None,
+                   help="question JSON file; may be repeated for multi-question runs. "
+                        "Defaults to samples/question_ar.json when omitted.")
     p.add_argument("--gold", default=None)
     p.add_argument("--split", choices=["dev", "test"], default="dev")
     p.add_argument("--tolerance", type=float, default=None)
@@ -316,16 +456,24 @@ def main():
 
     args = p.parse_args()
 
-    question = load_question(args.question)
+    qpaths = args.question if args.question else [str(ROOT / "samples" / "question_ar.json")]
+    questions = {}
+    for qp in qpaths:
+        q = load_question(qp)
+        if q.question_id in questions:
+            raise SystemExit(f"duplicate question_id in --question list: {q.question_id}")
+        questions[q.question_id] = q
+
     evidence = bool(args.gold and args.certify_real_teacher_gold and not args.mock)
     _banner(args, evidence)
-    print(f"question={question.question_id} profile={question.profile} "
-          f"rubric={question.rubric_version} max={question.max_score}")
+    for q in questions.values():
+        print(f"question={q.question_id} subject={q.subject} profile={q.profile} "
+              f"rubric={q.rubric_version} max={q.max_score}")
 
     try:
-        failures = run_injection(question, args)
+        failures = run_injection(questions, args)
         if args.gold and not args.injection_only:
-            run_gold(question, args)
+            run_gold(questions, args)
         elif not args.injection_only:
             print("\nNo --gold supplied: accuracy report skipped. "
                   "Section 5 needs real teacher grades (>=300 test answers per subject).")
