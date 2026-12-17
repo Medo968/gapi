@@ -111,6 +111,20 @@ def make_client(args):
 
 
 def run(args: argparse.Namespace) -> int:
+    # G3: a leftover <out>.partial means an earlier run did not finish cleanly.
+    # Refuse to append to it: mixing two runs would corrupt the output. No
+    # resume logic is implemented; --overwrite-partial deletes it first.
+    partial = args.out + ".partial"
+    if Path(partial).exists():
+        if getattr(args, "overwrite_partial", False):
+            Path(partial).unlink()
+        else:
+            raise CliError(
+                f"stale partial file exists: {partial}. "
+                f"Re-run with --overwrite-partial to delete it and start fresh, "
+                f"or inspect the file and move it away first."
+            )
+
     question = load_question(args.question)
     subs = read_answers(args.answers, question.question_id)
     client, model, provider = make_client(args)
@@ -182,6 +196,8 @@ def main(argv=None) -> int:
     g.add_argument("--pass-mark-distance", type=float, default=None, help="override question pass_mark_distance")
     g.add_argument("--length-min", type=int, default=None, help="override question length_min")
     g.add_argument("--length-max", type=int, default=None, help="override question length_max")
+    g.add_argument("--overwrite-partial", action="store_true",
+                   help="delete a stale <out>.partial before starting")
     g.set_defaults(func=run)
 
     args = parser.parse_args(argv)
