@@ -1,0 +1,83 @@
+"""Phase 2 task 4 - local WAL.
+
+Per-UTC-hour append-only JSONL of raw submitted answers, fsynced per write.
+A sidecar uploads closed (previous-hour) files to a StorageBackend and renames
+them *.uploaded. replay_into_store() pushes any unuploaded WAL file back into a
+SubmissionStore after a crash.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .schema import Submission
+
+
+def _bucket_from_path(p: Path) -> str:
+    stem = p.name[len("wal-"):]
+    if stem.endswith(".jsonl"):
+        stem = stem[:-len(".jsonl")]
+    return stem
+
+
+def _current_bucket() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d%H")
+
+
+def append_submission(root, submission, *, hour_bucket: str | None = None) -> Path:
+    """Append one submission to the WAL file for the given hour bucket.
+
+    Creates the directory if needed. fsync after every write so a crash does
+    not lose accepted bytes. Returns the path written to.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    bucket = hour_bucket or _current_bucket()
+    path = root / f"wal-{bucket}.jsonl"
+    line = json.dumps({
+        "submission_id": submission.submission_id,
+        "student_id": submission.student_id,
+        "question_id": submission.question_id,
+        "answer": submission.answer,
+    }, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return path
+
+
+def read_wal_file(path) -> list[Submission]:
+    out: list[Submission] = []
+    for line in Path(path).read_text("utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        out.append(Submission(
+            submission_id=row["submission_id"],
+            student_id=row["student_id"],
+            question_id=row["question_id"],
+            answer=row["answer"],
+        ))
+    return out
+
+
+def list_pending_wal_files(root) -> list[Path]:
+    root = Path(root)
+    if not root.exists():
+        return []
+    return sorted(p for p in root.glob("wal-*.jsonl") if p.is_file())
+
+
+def replay_into_store(root, store) -> int:
+    """Push every unuploaded WAL file back into the store. Returns the count
+    of newly enqueued submissions (duplicate submission_ids are ignored)."""
+    n = 0
+    for path in list_pending_wal_files(root):
+        for sub in read_wal_file(path):
+            if store.enqueue(sub):
+                n += 1
+    return n
