@@ -16,8 +16,10 @@ SYNTHETIC test data only (rule 9).
 from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from ..auth import check_bearer
 from ..schema import Submission
 from ..store import SubmissionStore
 from .. import wal as _wal
@@ -28,7 +30,7 @@ class SubmissionBatch(BaseModel):
     submissions: list[Submission] = Field(min_length=1)
 
 
-def create_app(store: SubmissionStore, *, wal_root=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -42,6 +44,21 @@ def create_app(store: SubmissionStore, *, wal_root=None) -> FastAPI:
     the WAL layer is skipped (tests / offline runs).
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
+
+    if api_token is not None:
+        @app.middleware("http")
+        async def _require_bearer(request, call_next):
+            # Health endpoints stay open so the load balancer probe keeps working.
+            if request.url.path in ("/healthz", "/readyz"):
+                return await call_next(request)
+            auth_header = request.headers.get("authorization")
+            if not check_bearer(auth_header, api_token):
+                return JSONResponse(
+                    {"detail": "unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return await call_next(request)
 
     @app.get("/healthz")
     def healthz() -> dict:
