@@ -89,6 +89,7 @@ class SubmissionStore(Protocol):
     def save_grade(self, grade: Grade) -> None: ...
     def get_grade(self, submission_id: str) -> Grade | None: ...
     def get_status(self, submission_id: str) -> str | None: ...
+    def ping(self) -> bool: ...
 
 
 # --------------------------------------------------------- in memory ----
@@ -137,6 +138,9 @@ class InMemorySubmissionStore:
     def get_status(self, submission_id: str) -> str | None:
         return self._status.get(submission_id)
 
+    def ping(self) -> bool:
+        return True
+
     def close(self) -> None:  # symmetry with SqliteStore
         pass
 
@@ -148,6 +152,13 @@ class SqliteStore:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
+
+    def ping(self) -> bool:
+        try:
+            self.conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
 
     def close(self) -> None:
         self.conn.close()

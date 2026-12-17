@@ -20,7 +20,10 @@ MODULES = [
     "prompts", "llm", "parser", "scoring", "router", "pipeline",
 ]
 
-ALLOWED_RUNTIME = {"pydantic", "httpx"}
+# Phase 1 (rule 5): pydantic, httpx. Phase 2-2 adds the FastAPI ingest layer,
+# so fastapi + uvicorn are now allowed runtime dependencies too. The fence
+# stays: any further runtime dep still fails this test.
+ALLOWED_RUNTIME = {"pydantic", "httpx", "fastapi", "uvicorn"}
 ALLOWED_DEV = {"pytest"}
 
 
