@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from ..schema import Submission
 from ..store import SubmissionStore
+from .. import wal as _wal
 
 
 class SubmissionBatch(BaseModel):
@@ -27,13 +28,18 @@ class SubmissionBatch(BaseModel):
     submissions: list[Submission] = Field(min_length=1)
 
 
-def create_app(store: SubmissionStore) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
     store lookups, no LLM calls, no routing, no scoring. The hourly grader
     reads pending rows via store.pending_grouped() and writes back via
     store.save_grade().
+
+    When wal_root is given, every POST is written to the local WAL BEFORE
+    store.enqueue() so a crash between the two is recoverable via
+    wal.replay_into_store(). Without wal_root the endpoint still works and
+    the WAL layer is skipped (tests / offline runs).
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
 
@@ -52,6 +58,12 @@ def create_app(store: SubmissionStore) -> FastAPI:
         accepted: list[str] = []
         duplicates: list[str] = []
         for sub in batch.submissions:
+            if wal_root is not None:
+                # Write-ahead: append to the local WAL BEFORE the store insert.
+                # A crash between the two is recoverable via replay_into_store.
+                # Every POST is logged, including duplicates: the store's
+                # uniqueness check is what dedups, not the WAL.
+                _wal.append_submission(wal_root, sub)
             if store.enqueue(sub):
                 accepted.append(sub.submission_id)
             else:
