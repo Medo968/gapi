@@ -151,6 +151,23 @@ class Pipeline:
                 })
             return
         self.calls += 1
+        # G1: a truncated reply is never trusted. Retry the whole batch once;
+        # if it is still truncated, every answer becomes review with the
+        # "truncated" flag and nothing from it is cached.
+        if reply.truncated:
+            if attempt == 1:
+                self.retry_calls += 1
+                logger.info("truncated reply; retrying %d answer(s)", len(items))
+                self._run_batch(items, results, attempt=2)
+                return
+            for key, grader, _ in items:
+                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=reply)
+                results[key] = grade.model_copy(update={
+                    "status": "review",
+                    "tier": 3,
+                    "flags": list(grade.flags) + ["truncated"],
+                })
+            return
         parsed = parse_reply(reply.text, self.question, len(items))
         tier = 2  # C4: LLM graded is tier 2; the "retried" flag marks retries
 

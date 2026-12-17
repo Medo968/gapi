@@ -48,6 +48,7 @@ class LLMReply:
     provider: str
     usage: TokenUsage
     thinking: str = ""
+    truncated: bool = False
 
 
 class LLMError(RuntimeError):
@@ -299,7 +300,9 @@ class OpenRouterClient:
 
     def _reply(self, data: Mapping) -> LLMReply:
         try:
-            text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
+            finish_reason = choice.get("finish_reason")
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError("malformed completion response") from exc
         usage = parse_usage(data.get("usage") or {})
@@ -312,7 +315,11 @@ class OpenRouterClient:
         )
         if usage.reasoning_tokens:
             logger.warning("reasoning tokens present: %d (expected 0)", usage.reasoning_tokens)
-        return LLMReply(text=text or "", model=model, provider=provider, usage=usage)
+        truncated = finish_reason == "length"
+        if truncated:
+            logger.warning("reply was truncated (finish_reason=length)")
+        return LLMReply(text=text or "", model=model, provider=provider,
+                        usage=usage, truncated=truncated)
 
 
 # ------------------------------------------------------------------ ollama ----
@@ -534,8 +541,12 @@ class OllamaClient:
                 "ollama returned thinking text (%d chars) although reasoning was requested off",
                 len(thinking),
             )
+        truncated = data.get("done_reason") == "length"
+        if truncated:
+            logger.warning("ollama reply was truncated (done_reason=length)")
         return LLMReply(
-            text=text, model=model, provider="ollama", usage=usage, thinking=thinking
+            text=text, model=model, provider="ollama", usage=usage,
+            thinking=thinking, truncated=truncated,
         )
 
 
