@@ -24,7 +24,7 @@ from typing import Callable, Sequence
 
 from .cache import CacheStore, InMemoryCache, restamp
 from .hashing import question_cache_key
-from .llm import LLMClient, LLMError, LLMReply
+from .llm import LLMClient, LLMError, LLMFatalError, LLMReply
 from .normalize import normalize
 from .parser import parse_reply
 from .prompts import PROMPT_VERSION, build_payload
@@ -137,6 +137,10 @@ class Pipeline:
         payload = build_payload(self.question, [g for _, g, _ in items])
         try:
             reply = self.client.complete(payload)
+        except LLMFatalError:
+            # G2: configuration errors must not be retried and must not be
+            # swallowed as review/llm_error. Propagate to the caller.
+            raise
         except LLMError as exc:
             logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
             if attempt == 1:

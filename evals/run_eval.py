@@ -33,6 +33,7 @@ from evals.metrics import (
 from gapi.cache import InMemoryCache  # noqa: E402
 from gapi.llm import (  # noqa: E402
     DEFAULT_PROVIDER_SLUG,
+    LLMFatalError,
     MockClient,
     OllamaClient,
     OpenRouterClient,
@@ -321,12 +322,16 @@ def main():
     print(f"question={question.question_id} profile={question.profile} "
           f"rubric={question.rubric_version} max={question.max_score}")
 
-    failures = run_injection(question, args)
-    if args.gold and not args.injection_only:
-        run_gold(question, args)
-    elif not args.injection_only:
-        print("\nNo --gold supplied: accuracy report skipped. "
-              "Section 5 needs real teacher grades (>=300 test answers per subject).")
+    try:
+        failures = run_injection(question, args)
+        if args.gold and not args.injection_only:
+            run_gold(question, args)
+        elif not args.injection_only:
+            print("\nNo --gold supplied: accuracy report skipped. "
+                  "Section 5 needs real teacher grades (>=300 test answers per subject).")
+    except LLMFatalError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 3
     return 1 if failures else 0
 
 

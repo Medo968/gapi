@@ -58,6 +58,14 @@ class LLMError(RuntimeError):
         self.attempts = attempts
 
 
+class LLMFatalError(LLMError):
+    """Configuration-level provider failure (HTTP 401/402/404, missing key).
+    Never retried, never caught by the pipeline, exits the CLI non-zero and
+    keeps the partial file. There is no point retrying: the key is wrong,
+    the account is out of credit, or the model/endpoint does not exist."""
+    pass
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     def complete(self, prompt: str) -> LLMReply:
@@ -270,6 +278,24 @@ class OpenRouterClient:
                     )
                     self._sleep(delay)
                     continue
+                # G2: a 200 body with an "error" object and no "choices" is a
+                # provider-side transient failure; retry it like a 5xx.
+                if "choices" not in data and isinstance(data.get("error"), dict):
+                    if attempt >= max_attempts:
+                        raise LLMError(
+                            f"HTTP 200 with provider error body after {attempt} attempts: "
+                            f"{data.get('error', {}).get('message', 'unknown')}",
+                            attempts=attempt,
+                        )
+                    delay = self._delay(attempt)
+                    logger.warning(
+                        "retrying after HTTP 200 with provider error body "
+                        "(attempt %d/%d, sleep %.1fs): %s",
+                        attempt, max_attempts, delay,
+                        data.get("error", {}).get("message", "unknown"),
+                    )
+                    self._sleep(delay)
+                    continue
                 return self._reply(data)
 
             if response.status_code == 429 or response.status_code >= 500:
@@ -289,6 +315,14 @@ class OpenRouterClient:
                 )
                 self._sleep(delay)
                 continue
+
+            # G2: 401/402/404 are configuration errors; never retry.
+            if response.status_code in (401, 402, 404):
+                raise LLMFatalError(
+                    f"HTTP {response.status_code}: {response.text[:200]}",
+                    status=response.status_code,
+                    attempts=attempt,
+                )
 
             raise LLMError(
                 f"HTTP {response.status_code}: {response.text[:200]}",

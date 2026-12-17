@@ -21,6 +21,7 @@ from pathlib import Path
 from .cache import InMemoryCache
 from .llm import (
     DEFAULT_PROVIDER_SLUG,
+    LLMFatalError,
     MockClient,
     OllamaClient,
     OpenRouterClient,
@@ -186,6 +187,11 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except LLMFatalError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        print("Provider configuration error (bad key, no credit, or unknown model). "
+              "The partial file was kept for inspection.", file=sys.stderr)
+        return 3
     except CliError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
