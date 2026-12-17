@@ -36,6 +36,7 @@ from gapi.llm import (  # noqa: E402
     resolve_provider_slug,
 )
 from gapi.normalize import normalize                               # noqa: E402
+from gapi.parser import parse_reply                                # noqa: E402
 from gapi.prompts import PROMPT_VERSION, build_prefix              # noqa: E402
 from gapi.rubric import load_question                              # noqa: E402
 
@@ -45,8 +46,11 @@ CLOSE = "\u27e7"
 PROBE_ANSWER = "\u0644\u0627 \u0623\u0639\u0631\u0641"
 
 
+_FAILS: list[str] = []
+
+
 def ok(m): print(f"OK    {m}")
-def fail(m): print(f"FAIL  {m}")
+def fail(m): _FAILS.append(m); print(f"FAIL  {m}")
 def warn(m): print(f"WARN  {m}")
 def na(m): print(f"N/A   {m}")
 
@@ -56,6 +60,21 @@ def _prompt():
     question = load_question(root / "samples" / "question_ar.json")
     grader, _ = normalize(PROBE_ANSWER, question)
     return build_prefix(question) + f"1|{OPEN}{grader}{CLOSE}\n"
+
+
+def _two_answer_batch(client, label):
+    """G4: send one two-answer batch and fail if parse_reply reports it dirty."""
+    root = Path(__file__).resolve().parents[1]
+    question = load_question(root / "samples" / "question_ar.json")
+    g1, _ = normalize(PROBE_ANSWER, question)
+    g2, _ = normalize("H2O", question)
+    prompt = build_prefix(question) + f"1|{OPEN}{g1}{CLOSE}\n2|{OPEN}{g2}{CLOSE}\n"
+    reply = client.complete(prompt)
+    parsed = parse_reply(reply.text, question, 2)
+    if parsed.dirty:
+        fail(f"{label}: two-answer batch reply is dirty: {parsed.errors}")
+    else:
+        ok(f"{label}: two-answer batch parsed cleanly")
 
 
 def openrouter_list(slug):
@@ -88,7 +107,9 @@ def openrouter_go(slug):
         for n in (1, 2):
             r = client.complete(prompt)
             replies.append(r)
-            print(f"call {n}: provider={r.provider!r} text={r.text!r} usage={r.usage}")
+            print(f"call {n}: model={r.model!r} provider={r.provider!r} text={r.text!r} usage={r.usage}")
+        print("--- E: two-answer batch, parse_reply must report clean ---")
+        _two_answer_batch(client, "E")
     first, second = replies
     target = "".join(c for c in resolve_provider_slug() if c.isalnum()).lower()
     got = "".join(c for c in first.provider if c.isalnum()).lower()
@@ -101,7 +122,6 @@ def openrouter_go(slug):
         ok(f"D: cached prompt tokens on call 2 = {second.usage.cached_prompt_tokens}")
     else:
         warn("D: no cached prompt tokens reported on call 2")
-
 
 def ollama_list(base_url, model):
     print(f"--- A: GET {base_url}/api/tags ---")
@@ -128,6 +148,8 @@ def ollama_go(base_url, model, num_ctx):
             r = client.complete(prompt)
             replies.append(r)
             print(f"call {n}: model={r.model!r} text={r.text!r} usage={r.usage}")
+        print("--- E: two-answer batch, parse_reply must report clean ---")
+        _two_answer_batch(client, "E")
     first, second = replies
     if first.model.endswith(":cloud"):
         warn(f"B: provider={first.provider!r} but {first.model!r} is CLOUD-hosted: prompts LEAVE this machine")
@@ -144,8 +166,8 @@ def ollama_go(base_url, model, num_ctx):
         ok(f"prompt tokens {first.usage.prompt_tokens} fit inside num_ctx {num_ctx}")
     warn("accuracy from a local model is NOT the locked DeepSeek/SAIL Research target")
 
-
 def main():
+    _FAILS.clear()
     p = argparse.ArgumentParser()
     p.add_argument("--provider", choices=["ollama", "openrouter"], default="ollama")
     p.add_argument("--go", action="store_true")
@@ -163,7 +185,7 @@ def main():
             openrouter_go(slug)
         else:
             print("\nRe-run with --go to spend credit on B/C/D.")
-        return 0
+        return 1 if _FAILS else 0
 
     model = resolve_ollama_model(a.model)
     if not model:
@@ -182,7 +204,7 @@ def main():
         ollama_go(a.base_url, resolved, a.num_ctx)
     else:
         print("\nRe-run with --go to send two local completions (no spend).")
-    return 0
+    return 1 if _FAILS else 0
 
 
 if __name__ == "__main__":
