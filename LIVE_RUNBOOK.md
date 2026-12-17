@@ -99,40 +99,6 @@ These four facts are the only way to confirm the ModelRun assumptions.
 - Do not commit `.env`. It is git-ignored; check with `git status`.
 - Do not change `gapi/pricing.py` without Medo's confirmation of current
   OpenRouter prices.
-## Phase 2 - the running system (API + worker)
-
-Phase 1 is the offline grading core (`python -m gapi.cli grade`). Phase 2 wraps it in an HTTP API and a worker process that share one database.
-
-### What runs where
-
-- **Server 1 (ingest)** - `python -m gapi.api` - accepts submissions, writes to WAL + DB. No model calls.
-- **Server 2 (grader)** - `python -m gapi.worker --once --questions <file-or-dir>` - grades pending rows.
-- **Server 2 (analytics)** - functions in `gapi/analytics.py`; no CLI yet.
-
-### One-machine smoke test (mock provider, no key, no spend)
-
-```powershell
-Remove-Item gapi.db -ErrorAction SilentlyContinue
-$job = Start-Job -ScriptBlock {
-    Set-Location D:\GAPISP
-    $env:GAPI_PROVIDER = "mock"
-    $env:GAPI_STORE_PATH = "D:\GAPISP\gapi.db"
-    .\.venv\Scripts\python.exe -m gapi.api --log-level WARNING
-}
-# wait for /readyz, POST two answers, stop the job, then:
-$env:GAPI_PROVIDER = "mock"
-$env:GAPI_STORE_PATH = "D:\GAPISP\gapi.db"
-.\.venv\Scripts\python.exe -m gapi.worker --once --questions samples\question_ar.json
-Expected: POST -> accepted=SMOKE-1,SMOKE-2; worker logs questions=1 pending=2 graded=2; SQLite shows SMOKE-1 tier=2 score=0.0 and SMOKE-2 tier=1 flags=[empty].
-## Phase 2 - the running system (API + worker)
-
-Phase 1 is the offline grading core (`python -m gapi.cli grade`). Phase 2 wraps it in an HTTP API and a worker process that share one database.
-
-### What runs where
-
-- **Server 1 (ingest)** - `python -m gapi.api` - accepts submissions, writes to WAL + DB. No model calls.
-- **Server 2 (grader)** - `python -m gapi.worker --once --questions <file-or-dir>` - grades pending rows.
-- **Server 2 (analytics)** - functions in `gapi/analytics.py`; no CLI yet.
 
 ## Phase 2 - the running system (API + worker)
 
