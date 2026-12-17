@@ -82,6 +82,14 @@ def write_grades(grades, path: str) -> None:
             fh.write(json.dumps(grade.model_dump(), ensure_ascii=False) + "\n")
 
 
+def write_grade_incremental(grade, partial_path: str) -> None:
+    """Append one grade to the partial file and flush."""
+    Path(partial_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(partial_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(grade.model_dump(), ensure_ascii=False) + "\n")
+        f.flush()
+
+
 def make_client(args):
     if args.provider == "mock":
         return MockClient(mode=args.mock_mode), "mock", "mock"
@@ -125,8 +133,14 @@ def run(args: argparse.Namespace) -> int:
         cache=InMemoryCache(),
         config=PipelineConfig(batch_size=args.batch_size, routing=routing),
     )
-    grades = pipe.grade(subs)
+    partial = args.out + ".partial"
+    try:
+        grades = pipe.grade(subs, on_grade=lambda g: write_grade_incremental(g, partial))
+    except Exception:
+        # partial file stays on crash
+        raise
     write_grades(grades, args.out)
+    Path(partial).unlink(missing_ok=True)
 
     st = pipe.stats()
     auto = sum(1 for g in grades if g.status == "auto")

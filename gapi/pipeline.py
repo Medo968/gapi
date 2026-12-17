@@ -183,7 +183,7 @@ class Pipeline:
             )
 
     # -- public --------------------------------------------------------------
-    def grade(self, submissions: Sequence[Submission]) -> list[Grade]:
+    def grade(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
         if not submissions:
             return []
 
@@ -201,6 +201,9 @@ class Pipeline:
             entries.append((sub, grader, hash_form, key))
 
         reps: dict[str, tuple[Submission, str, str, str]] = {}
+        subs_by_key: dict[str, list[Submission]] = {}
+        for sub, _, _, key in entries:
+            subs_by_key.setdefault(key, []).append(sub)
         for entry in entries:
             reps.setdefault(entry[3], entry)
         self._unique_keys = len(reps)
@@ -208,33 +211,45 @@ class Pipeline:
         results: dict[str, Grade] = {}
         pending: list[tuple[str, str, str]] = []
 
+        def emit_for_key(key: str) -> None:
+            if on_grade is None or key not in results:
+                return
+            for sub in subs_by_key[key]:
+                on_grade(restamp(results[key], sub.submission_id))
+
+        # Phase 1: resolve cache hits, overrides, and forced zeros
         for key, (sub, grader, hash_form, _) in reps.items():
             if key in self._overrides:
                 grade = self._override_grade(key, self._overrides[key])
-                # C4: override is tier 0, but if routed to review, bump to 3.
                 if grade.status == "review":
                     grade = grade.model_copy(update={"tier": 3})
                 results[key] = grade
+                emit_for_key(key)
                 continue
             cached = self.cache.get(key, hash_form)
             if cached is not None:
                 results[key] = cached.model_copy(
                     update={"tier": 0, "flags": list(cached.flags) + ["cache_hit"]}
                 )
-                # C4: if the cached grade was routed to review, bump tier to 3.
                 if results[key].status == "review":
                     results[key] = results[key].model_copy(update={"tier": 3})
+                emit_for_key(key)
                 continue
             if forced_zero_reason(self.question, grader) is not None:
                 grade = self._grade_from_items("PENDING", grader, (), tier=1)
                 results[key] = grade
                 self._store(key, hash_form, grade)
+                emit_for_key(key)
                 continue
             pending.append((key, grader, hash_form))
 
+        # Phase 2: batch the pending items, emit per-chunk as soon as known
         for chunk in _chunks(pending, self.config.batch_size):
             self._run_batch(chunk, results, attempt=1)
+            for key, _, _ in chunk:
+                emit_for_key(key)
 
+        # Phase 3: build final output in input order (no callback here)
         out: list[Grade] = []
         for sub, _, _, key in entries:
             grade = restamp(results[key], sub.submission_id)

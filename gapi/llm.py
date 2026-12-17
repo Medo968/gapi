@@ -241,7 +241,35 @@ class OpenRouterClient:
                 continue
 
             if response.status_code == 200:
-                return self._reply(response.json())
+                try:
+                    data = response.json()
+                except Exception as exc:
+                    if attempt >= max_attempts:
+                        raise LLMError(
+                            f"HTTP 200 but response is not JSON after {attempt} attempts: {exc}",
+                            attempts=attempt,
+                        ) from exc
+                    delay = self._delay(attempt)
+                    logger.warning(
+                        "retrying after HTTP 200 with non-JSON body (attempt %d/%d, sleep %.1fs): %s",
+                        attempt, max_attempts, delay, exc,
+                    )
+                    self._sleep(delay)
+                    continue
+                if not isinstance(data, dict):
+                    if attempt >= max_attempts:
+                        raise LLMError(
+                            f"HTTP 200 but response is not a JSON object after {attempt} attempts",
+                            attempts=attempt,
+                        )
+                    delay = self._delay(attempt)
+                    logger.warning(
+                        "retrying after HTTP 200 with non-object body (attempt %d/%d, sleep %.1fs)",
+                        attempt, max_attempts, delay,
+                    )
+                    self._sleep(delay)
+                    continue
+                return self._reply(data)
 
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt >= max_attempts:
@@ -436,7 +464,35 @@ class OllamaClient:
                 continue
 
             if response.status_code == 200:
-                return self._reply(response.json())
+                try:
+                    data = response.json()
+                except Exception as exc:
+                    if attempt >= max_attempts:
+                        raise LLMError(
+                            f"HTTP 200 but response is not JSON after {attempt} attempts: {exc}",
+                            attempts=attempt,
+                        ) from exc
+                    delay = self._delay(attempt)
+                    logger.warning(
+                        "retrying after HTTP 200 with non-JSON body (attempt %d/%d, sleep %.1fs): %s",
+                        attempt, max_attempts, delay, exc,
+                    )
+                    self._sleep(delay)
+                    continue
+                if not isinstance(data, dict):
+                    if attempt >= max_attempts:
+                        raise LLMError(
+                            f"HTTP 200 but response is not a JSON object after {attempt} attempts",
+                            attempts=attempt,
+                        )
+                    delay = self._delay(attempt)
+                    logger.warning(
+                        "retrying after HTTP 200 with non-object body (attempt %d/%d, sleep %.1fs)",
+                        attempt, max_attempts, delay,
+                    )
+                    self._sleep(delay)
+                    continue
+                return self._reply(data)
 
             # Older / non-thinking models reject the think field outright.
             if response.status_code == 400 and send_think and "think" in response.text.lower():
