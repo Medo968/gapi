@@ -1,0 +1,146 @@
+"""Phase 2 task 9 - env-driven settings.
+
+A single Settings object that every entry point (api, worker, analytics) reads
+from env, so nothing calls os.environ at random places.
+
+Validation happens in from_env(): batch_size in 20..50 (same as PipelineConfig), interval > 0, port in
+1..65535, provider in {mock, ollama, openrouter}, and provider=openrouter
+requires OPENROUTER_API_KEY (non-empty, not the placeholder).
+
+from_env() takes an optional mapping so tests never have to mutate os.environ.
+
+SYNTHETIC test data only (rule 9).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Mapping
+
+from .llm import (
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+)
+
+_PROVIDERS = ("mock", "ollama", "openrouter")
+_PLACEHOLDER_PREFIX = "sk-or-..."
+
+_DEFAULT_MODEL_BY_PROVIDER = {
+    "mock": "mock",
+    "ollama": DEFAULT_OLLAMA_MODEL,
+    "openrouter": DEFAULT_OPENROUTER_MODEL,
+}
+
+
+class ConfigError(ValueError):
+    """An environment setting is missing, malformed, or out of range."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    store_path: str
+    wal_root: str | None
+    provider: str
+    model: str
+    openrouter_key: str | None
+    batch_size: int
+    interval_s: float
+    host: str
+    port: int
+    api_token: str | None
+    require_auth: bool
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        if env is None:
+            env = os.environ
+
+        store_path = env.get("GAPI_STORE_PATH") or "gapi.db"
+
+        raw_wal = env.get("GAPI_WAL_ROOT")
+        wal_root = raw_wal if raw_wal else None
+
+        provider = env.get("GAPI_PROVIDER") or "mock"
+        if provider not in _PROVIDERS:
+            raise ConfigError(
+                f"provider must be one of {_PROVIDERS}, got {provider!r}"
+            )
+
+        model = env.get("GAPI_MODEL") or _DEFAULT_MODEL_BY_PROVIDER[provider]
+
+        raw_key = env.get("OPENROUTER_API_KEY") or ""
+        if provider == "openrouter":
+            if not raw_key or raw_key.startswith(_PLACEHOLDER_PREFIX):
+                raise ConfigError(
+                    "provider=openrouter requires a real OPENROUTER_API_KEY "
+                    "(empty or placeholder sk-or-... rejected)"
+                )
+        openrouter_key = raw_key if raw_key else None
+
+        batch_size = _int_env(env, "GAPI_BATCH_SIZE", 20)
+        # Match PipelineConfig (allow_small=False): production requires 20..50.
+        if not 20 <= batch_size <= 50:
+            raise ConfigError(
+                f"batch_size must be between 20 and 50, got {batch_size}"
+            )
+
+        interval_s = _float_env(env, "GAPI_INTERVAL_S", 3600.0)
+        if interval_s <= 0:
+            raise ConfigError(
+                f"interval_s must be > 0, got {interval_s}"
+            )
+
+        host = env.get("GAPI_HOST") or "127.0.0.1"
+
+        port = _int_env(env, "GAPI_PORT", 8000)
+        if not 1 <= port <= 65535:
+            raise ConfigError(f"port must be 1..65535, got {port}")
+
+        api_token = env.get("GAPI_API_TOKEN") or None
+        require_auth = _bool_env(env, "GAPI_REQUIRE_AUTH", False)
+        if require_auth and not api_token:
+            raise ConfigError(
+                "require_auth=true requires api_token to be set (env GAPI_API_TOKEN)"
+            )
+
+        return cls(
+            store_path=store_path,
+            wal_root=wal_root,
+            provider=provider,
+            model=model,
+            openrouter_key=openrouter_key,
+            batch_size=batch_size,
+            interval_s=interval_s,
+            host=host,
+            port=port,
+            api_token=api_token,
+            require_auth=require_auth,
+        )
+
+
+def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _float_env(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
+
+
+def _bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if not raw:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
