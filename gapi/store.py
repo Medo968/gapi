@@ -1,0 +1,251 @@
+"""Phase 2 task 1 - submission/grades store.
+
+The buffer between ingest (server 1) and grading (hourly cron / server 2).
+
+Two implementations, same protocol:
+
+  InMemorySubmissionStore  dict-backed, for fast tests
+  SqliteStore              stdlib sqlite3, no extra deps
+
+Same DDL shape is Postgres-compatible (only AUTOINCREMENT needs changing,
+noted below); a PgStore will implement the same SubmissionStore protocol
+when needed.
+
+Rows are keyed by submission_id (idempotent enqueue, one grade per submission).
+Pending rows are ordered by insertion, so the cron processes answers in
+arrival order.
+
+SYNTHETIC test data only (rule 9).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Protocol, runtime_checkable
+
+from .schema import Grade, Submission
+
+
+# -------------------------------------------------------------- schema ----
+
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    # Postgres note: replace "INTEGER PRIMARY KEY AUTOINCREMENT" with
+    # "BIGSERIAL PRIMARY KEY" or "INTEGER GENERATED ALWAYS AS IDENTITY".
+    """
+    CREATE TABLE IF NOT EXISTS submissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        submission_id TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL,
+        question_id TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_q_status "
+    "ON submissions(question_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS grades (
+        submission_id TEXT PRIMARY KEY,
+        item_ids TEXT NOT NULL,
+        score REAL NOT NULL,
+        max_score REAL NOT NULL,
+        reason TEXT NOT NULL,
+        tier INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        flags TEXT NOT NULL,
+        model TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        rubric_version TEXT NOT NULL,
+        graded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+)
+
+
+def apply_migrations(conn) -> None:
+    """Apply all schema statements. Idempotent. Accepts any DB-API 2.0
+    connection (sqlite3, psycopg, ...)."""
+    cur = conn.cursor()
+    try:
+        for stmt in SCHEMA_STATEMENTS:
+            cur.execute(stmt)
+        conn.commit()
+    finally:
+        cur.close()
+
+
+# ------------------------------------------------------------ protocol ----
+
+@runtime_checkable
+class SubmissionStore(Protocol):
+    def enqueue(self, submission: Submission) -> bool: ...
+    def pending(self, question_id: str | None = None, *,
+                limit: int | None = None) -> list[Submission]: ...
+    def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]: ...
+    def save_grade(self, grade: Grade) -> None: ...
+    def get_grade(self, submission_id: str) -> Grade | None: ...
+    def get_status(self, submission_id: str) -> str | None: ...
+
+
+# --------------------------------------------------------- in memory ----
+
+class InMemorySubmissionStore:
+    """Dict-backed store for tests. Preserves insertion order in Python 3.7+."""
+
+    def __init__(self) -> None:
+        self._submissions: dict[str, Submission] = {}
+        self._status: dict[str, str] = {}
+        self._grades: dict[str, Grade] = {}
+
+    def enqueue(self, submission: Submission) -> bool:
+        if submission.submission_id in self._submissions:
+            return False
+        self._submissions[submission.submission_id] = submission
+        self._status[submission.submission_id] = "pending"
+        return True
+
+    def pending(self, question_id: str | None = None, *,
+                limit: int | None = None) -> list[Submission]:
+        out: list[Submission] = []
+        for sid, sub in self._submissions.items():
+            if self._status.get(sid) != "pending":
+                continue
+            if question_id is not None and sub.question_id != question_id:
+                continue
+            out.append(sub)
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]:
+        grouped: dict[str, list[Submission]] = {}
+        for sub in self.pending(limit=limit):
+            grouped.setdefault(sub.question_id, []).append(sub)
+        return grouped
+
+    def save_grade(self, grade: Grade) -> None:
+        self._grades[grade.submission_id] = grade
+        self._status[grade.submission_id] = grade.status
+
+    def get_grade(self, submission_id: str) -> Grade | None:
+        return self._grades.get(submission_id)
+
+    def get_status(self, submission_id: str) -> str | None:
+        return self._status.get(submission_id)
+
+    def close(self) -> None:  # symmetry with SqliteStore
+        pass
+
+
+# ------------------------------------------------------------- sqlite ----
+
+class SqliteStore:
+    """sqlite3-backed store. stdlib only; no extra dependencies."""
+
+    def __init__(self, db_path: str = ":memory:") -> None:
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def enqueue(self, submission: Submission) -> bool:
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO submissions "
+            "(submission_id, student_id, question_id, answer) "
+            "VALUES (?, ?, ?, ?)",
+            (submission.submission_id, submission.student_id,
+             submission.question_id, submission.answer),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def pending(self, question_id: str | None = None, *,
+                limit: int | None = None) -> list[Submission]:
+        sql = (
+            "SELECT submission_id, student_id, question_id, answer "
+            "FROM submissions WHERE status = 'pending'"
+        )
+        params: list = []
+        if question_id is not None:
+            sql += " AND question_id = ?"
+            params.append(question_id)
+        sql += " ORDER BY id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [
+            Submission(
+                submission_id=r[0], student_id=r[1],
+                question_id=r[2], answer=r[3],
+            )
+            for r in rows
+        ]
+
+    def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]:
+        grouped: dict[str, list[Submission]] = {}
+        for sub in self.pending(limit=limit):
+            grouped.setdefault(sub.question_id, []).append(sub)
+        return grouped
+
+    def save_grade(self, grade: Grade) -> None:
+        self.conn.execute(
+            """INSERT OR REPLACE INTO grades
+               (submission_id, item_ids, score, max_score, reason, tier,
+                status, flags, model, provider, prompt_version, rubric_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                grade.submission_id,
+                json.dumps(grade.item_ids, ensure_ascii=False),
+                grade.score,
+                grade.max_score,
+                grade.reason,
+                grade.tier,
+                grade.status,
+                json.dumps(grade.flags, ensure_ascii=False),
+                grade.model,
+                grade.provider,
+                grade.prompt_version,
+                grade.rubric_version,
+            ),
+        )
+        self.conn.execute(
+            "UPDATE submissions SET status = ? WHERE submission_id = ?",
+            (grade.status, grade.submission_id),
+        )
+        self.conn.commit()
+
+    def get_grade(self, submission_id: str) -> Grade | None:
+        row = self.conn.execute(
+            "SELECT submission_id, item_ids, score, max_score, reason, tier, "
+            "status, flags, model, provider, prompt_version, rubric_version "
+            "FROM grades WHERE submission_id = ?",
+            (submission_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return Grade(
+            submission_id=row[0],
+            item_ids=json.loads(row[1]),
+            score=row[2],
+            max_score=row[3],
+            reason=row[4],
+            tier=row[5],
+            status=row[6],
+            flags=json.loads(row[7]),
+            model=row[8],
+            provider=row[9],
+            prompt_version=row[10],
+            rubric_version=row[11],
+        )
+
+    def get_status(self, submission_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT status FROM submissions WHERE submission_id = ?",
+            (submission_id,),
+        ).fetchone()
+        return row[0] if row else None
