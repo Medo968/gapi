@@ -67,9 +67,13 @@ def _client(args):
     return OpenRouterClient(api_key=key, model=model, provider_only=(slug,)), model, slug
 
 
-def _pipeline(question, args, batch_size):
-    client, model, provider = _client(args)
-    routing = routing_config_from_question(
+def _routing_for(question, args):
+    """Build a RoutingConfig from the question plus any CLI overrides.
+
+    F6: run_gold must use the same routing as production, so pass-mark and
+    length routing apply in the eval harness too.
+    """
+    return routing_config_from_question(
         question,
         injection_words=load_injection_words(),
         overrides={
@@ -79,6 +83,11 @@ def _pipeline(question, args, batch_size):
             "length_max": getattr(args, "length_max", None),
         },
     )
+
+
+def _pipeline(question, args, batch_size):
+    client, model, provider = _client(args)
+    routing = _routing_for(question, args)
     cfg = PipelineConfig(batch_size=batch_size, routing=routing, allow_small=True)
     return Pipeline(question, client, model=model, provider=provider,
                     cache=InMemoryCache(), config=cfg)
@@ -161,36 +170,43 @@ def run_gold(question, args):
     rows = [r for r in load_gold(args.gold, question) if r["split"] == args.split]
     if not rows:
         raise SystemExit(f"no gold rows for split {args.split!r}")
-    if args.split == "test" and len(rows) < MIN_TEST_ANSWERS:
-        print(f"WARN  only {len(rows)} test answers; section 5 requires >= {MIN_TEST_ANSWERS}")
 
     tolerance = args.tolerance if args.tolerance is not None else question.tolerance
     print(f"\nsplit={args.split}  n={len(rows)}  tolerance={tolerance} (absolute points difference)")
+
+    routing = _routing_for(question, args)
 
     sizes = [int(s) for s in args.batch_sizes.split(",")]
     accepted, blocked = [], []
     for size in sizes:
         try:
-            PipelineConfig(batch_size=size)
+            PipelineConfig(batch_size=size, allow_small=True)
             accepted.append(size)
         except ValueError:
             blocked.append(size)
     for size in blocked:
-        print(f"BLOCKED batch size {size}: PipelineConfig enforces 20..50 "
-              f"(section 3 vs section 5 conflict; needs a decision)")
+        print(f"BLOCKED batch size {size}: outside the 1..50 eval range "
+              f"(the production default still requires 20..50)")
 
-    primary = accepted[0] if accepted else 20
+    primary = args.batch_size
+    try:
+        PipelineConfig(batch_size=primary, allow_small=True)
+    except ValueError as exc:
+        raise SystemExit(f"--batch-size {primary}: {exc}") from exc
+    if primary not in accepted:
+        accepted.append(primary)
+        accepted.sort()
+
     pairs_by_size = {}
     recorders_by_size = {}
-    recorder = None
-    for size in accepted or [20]:
+    for size in accepted:
         client, model, provider = _client(args)
         recorder = UsageRecorder(client)
         recorders_by_size[size] = recorder
         pipe = Pipeline(question, recorder, model=model, provider=provider,
                         cache=InMemoryCache(),
-                        config=PipelineConfig(batch_size=size,
-                                              routing=RoutingConfig(injection_words=load_injection_words())))
+                        config=PipelineConfig(batch_size=size, routing=routing,
+                                              allow_small=True))
         subs = [
             Submission(submission_id=f"G{i}", student_id="GOLD",
                        question_id=question.question_id, answer=r["answer"])
@@ -261,10 +277,19 @@ def run_gold(question, args):
         print("cost/1000=n/a   cost formula is only valid for openrouter with sail-research")
 
     overall = summarize(pairs, tolerance)
-    verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
+    if args.split == "test" and len(rows) < MIN_TEST_ANSWERS:
+        verdict = "NOT MET (insufficient test answers)"
+    else:
+        verdict = gate_verdict(overall["within_rate"], overall["within_ci"][0])
+
     print(f"\nGATE within-tolerance >= 0.97: {verdict}")
     print("GATE review share: requires Medo's acceptance threshold (not configured)")
-
+    return {
+        "overall": overall,
+        "primary": primary,
+        "verdict": verdict,
+        "pairs_by_size": pairs_by_size,
+    }
 
 def main():
     p = argparse.ArgumentParser()
@@ -279,7 +304,9 @@ def main():
     p.add_argument("--mock-mode", choices=["dash", "full"], default="dash")
     p.add_argument("--plumbing", action="store_true", help="run the corpus without gold")
     p.add_argument("--injection-only", action="store_true")
-    p.add_argument("--batch-sizes", default="20,40")
+    p.add_argument("--batch-sizes", default="1,20,40")
+    p.add_argument("--batch-size", type=int, default=20,
+                   help="production batch size; the gate and per-question report use it")
     p.add_argument("--certify-real-teacher-gold", action="store_true")
     p.add_argument("--pass-mark", type=float, default=None)
     p.add_argument("--pass-mark-distance", type=float, default=None)

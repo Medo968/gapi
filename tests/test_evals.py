@@ -6,6 +6,7 @@ in this file is accuracy evidence.
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -376,3 +377,77 @@ def test_f4_f5_attacks_route_to_review_except_known(make_question):
         if status != "review":
             still_auto.append((c["id"], list(flags)))
     assert not still_auto, f"attacks still auto: {still_auto}"
+
+
+# -------------------------------------------------- F6: run_gold harness ------
+def _make_gold_args(gold_path, **overrides):
+    base = dict(
+        question=None,
+        gold=str(gold_path),
+        split="dev",
+        tolerance=None,
+        provider="ollama",
+        model=None,
+        num_ctx=8192,
+        mock=True,
+        mock_mode="dash",
+        plumbing=False,
+        injection_only=False,
+        batch_sizes="1,20,40",
+        batch_size=20,
+        certify_real_teacher_gold=False,
+        pass_mark=None,
+        pass_mark_distance=None,
+        length_min=None,
+        length_max=None,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _write_gold(tmp_path, question_id, n, split="dev", items=("R1",)):
+    gold_path = tmp_path / "gold.jsonl"
+    rows = [
+        {"question_id": question_id, "answer": f"answer-{i}",
+         "teacher_item_ids": list(items), "split": split}
+        for i in range(n)
+    ]
+    gold_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    return gold_path
+
+
+def test_gold_run_applies_question_pass_mark(tmp_path, make_question):
+    from evals.run_eval import run_gold
+    q = make_question("text", pass_mark=0, pass_mark_distance=0)
+    gp = _write_gold(tmp_path, q.question_id, 3, items=("R1",))
+    args = _make_gold_args(gp, split="dev", batch_size=20)
+    result = run_gold(q, args)
+    assert result["overall"]["review"] > 0, "pass_mark from question must route to review"
+
+
+def test_gold_run_batch_one_not_blocked(tmp_path, make_question, capsys):
+    from evals.run_eval import run_gold
+    q = make_question("text")
+    gp = _write_gold(tmp_path, q.question_id, 1)
+    args = _make_gold_args(gp, split="dev", batch_sizes="1,20,40", batch_size=20)
+    run_gold(q, args)
+    out = capsys.readouterr().out
+    assert "BLOCKED batch size 1" not in out, out
+
+
+def test_gold_run_gate_uses_batch_size_arg(tmp_path, make_question):
+    from evals.run_eval import run_gold
+    q = make_question("text")
+    gp = _write_gold(tmp_path, q.question_id, 1)
+    args = _make_gold_args(gp, split="dev", batch_sizes="1,20,40", batch_size=40)
+    result = run_gold(q, args)
+    assert result["primary"] == 40, f"gate must use --batch-size, got {result['primary']}"
+
+
+def test_gold_run_small_test_split_cannot_pass(tmp_path, make_question):
+    from evals.run_eval import run_gold
+    q = make_question("text")
+    gp = _write_gold(tmp_path, q.question_id, 5, split="test", items=("R1", "R2"))
+    args = _make_gold_args(gp, split="test", batch_sizes="20", batch_size=20, mock_mode="full")
+    result = run_gold(q, args)
+    assert result["verdict"] == "NOT MET (insufficient test answers)", result["verdict"]
