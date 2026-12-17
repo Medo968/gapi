@@ -37,3 +37,5 @@ Thumbs.db
 # --- run dumps (Phase 1 output) ----------------------------------------------
 run-output/
 *.txt
+
+*.db

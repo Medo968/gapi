@@ -99,3 +99,87 @@ These four facts are the only way to confirm the ModelRun assumptions.
 - Do not commit `.env`. It is git-ignored; check with `git status`.
 - Do not change `gapi/pricing.py` without Medo's confirmation of current
   OpenRouter prices.
+## Phase 2 - the running system (API + worker)
+
+Phase 1 is the offline grading core (`python -m gapi.cli grade`). Phase 2 wraps it in an HTTP API and a worker process that share one database.
+
+### What runs where
+
+- **Server 1 (ingest)** - `python -m gapi.api` - accepts submissions, writes to WAL + DB. No model calls.
+- **Server 2 (grader)** - `python -m gapi.worker --once --questions <file-or-dir>` - grades pending rows.
+- **Server 2 (analytics)** - functions in `gapi/analytics.py`; no CLI yet.
+
+### One-machine smoke test (mock provider, no key, no spend)
+
+```powershell
+Remove-Item gapi.db -ErrorAction SilentlyContinue
+$job = Start-Job -ScriptBlock {
+    Set-Location D:\GAPISP
+    $env:GAPI_PROVIDER = "mock"
+    $env:GAPI_STORE_PATH = "D:\GAPISP\gapi.db"
+    .\.venv\Scripts\python.exe -m gapi.api --log-level WARNING
+}
+# wait for /readyz, POST two answers, stop the job, then:
+$env:GAPI_PROVIDER = "mock"
+$env:GAPI_STORE_PATH = "D:\GAPISP\gapi.db"
+.\.venv\Scripts\python.exe -m gapi.worker --once --questions samples\question_ar.json
+Expected: POST -> accepted=SMOKE-1,SMOKE-2; worker logs questions=1 pending=2 graded=2; SQLite shows SMOKE-1 tier=2 score=0.0 and SMOKE-2 tier=1 flags=[empty].
+## Phase 2 - the running system (API + worker)
+
+Phase 1 is the offline grading core (`python -m gapi.cli grade`). Phase 2 wraps it in an HTTP API and a worker process that share one database.
+
+### What runs where
+
+- **Server 1 (ingest)** - `python -m gapi.api` - accepts submissions, writes to WAL + DB. No model calls.
+- **Server 2 (grader)** - `python -m gapi.worker --once --questions <file-or-dir>` - grades pending rows.
+- **Server 2 (analytics)** - functions in `gapi/analytics.py`; no CLI yet.
+
+## Phase 2 - the running system (API + worker)
+
+Server 1 (ingest): `python -m gapi.api` - accepts submissions, writes to WAL + DB, no model calls.
+Server 2 (grader): `python -m gapi.worker --once --questions <file|dir>` - grades pending rows.
+Analytics: functions in gapi/analytics.py; no CLI yet.
+
+### Smoke test (mock, no key, no spend)
+
+    Remove-Item gapi.db -ErrorAction SilentlyContinue
+    $job = Start-Job { Set-Location D:\GAPISP; $env:GAPI_PROVIDER='mock'; $env:GAPI_STORE_PATH='D:\GAPISP\gapi.db'; .\.venv\Scripts\python.exe -m gapi.api --log-level WARNING }
+    # wait for /readyz, POST two answers, stop the job, then:
+    .\.venv\Scripts\python.exe -m gapi.worker --once --questions samples\question_ar.json
+
+### Endpoints
+
+- POST /v1/submissions - body {"submissions": [{submission_id, student_id, question_id, answer}]}
+- GET  /v1/submissions/{id} - status (pending | auto | review)
+- GET  /v1/grades/{id} - full Grade record
+- GET  /healthz, /readyz, /metrics - always open (LB probes)
+
+/v1/* requires Authorization: Bearer <token> when GAPI_REQUIRE_AUTH=true.
+
+### Env vars (read by Settings.from_env)
+
+- GAPI_STORE_PATH (gapi.db), GAPI_WAL_ROOT (unset), GAPI_PROVIDER (mock)
+- GAPI_MODEL (per provider; openrouter default deepseek/deepseek-v4.1-flash-1214)
+- GAPI_PROVIDER_ONLY (modelrun), OPENROUTER_API_KEY (required if openrouter)
+- GAPI_BATCH_SIZE (20..50), GAPI_INTERVAL_S (3600)
+- GAPI_HOST/GAPI_PORT (127.0.0.1:8000)
+- GAPI_API_TOKEN, GAPI_REQUIRE_AUTH (false)
+
+### Exit codes
+
+- python -m gapi.api: 0 clean, 2 ConfigError
+- python -m gapi.worker: 0 clean, 2 config or bad --questions, 3 LLMFatalError
+
+### Tier semantics on a Grade
+
+- tier 0 - cache hit or teacher override (no model call)
+- tier 1 - deterministic zero (empty or symbol-only answer; flag "empty")
+- tier 2 - LLM graded (flag "retried" on the second attempt)
+- tier 3 - status="review" for any reason
+
+### Not yet wired for two boxes
+
+- SQLite is single-machine; PgStore is the next blocker
+- upload_closed_files has no running loop
+- replay_into_store has no startup hook
+- modelrun live smoke not done; MODELRUN prices in pricing.py unverified
