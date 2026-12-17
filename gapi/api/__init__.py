@@ -16,10 +16,11 @@ SYNTHETIC test data only (rule 9).
 from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from ..auth import check_bearer
+from ..observability import Metrics, metrics_text
 from ..schema import Submission
 from ..store import SubmissionStore
 from .. import wal as _wal
@@ -30,7 +31,7 @@ class SubmissionBatch(BaseModel):
     submissions: list[Submission] = Field(min_length=1)
 
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -49,7 +50,7 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None) -> Fast
         @app.middleware("http")
         async def _require_bearer(request, call_next):
             # Health endpoints stay open so the load balancer probe keeps working.
-            if request.url.path in ("/healthz", "/readyz"):
+            if request.url.path in ("/healthz", "/readyz", "/metrics"):
                 return await call_next(request)
             auth_header = request.headers.get("authorization")
             if not check_bearer(auth_header, api_token):
@@ -70,11 +71,21 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None) -> Fast
             raise HTTPException(status_code=503, detail="store not ready")
         return {"status": "ready"}
 
+    if metrics is not None:
+        @app.get("/metrics")
+        def metrics_endpoint():
+            return PlainTextResponse(
+                metrics_text(metrics),
+                media_type="text/plain; version=0.0.4",
+            )
+
     @app.post("/v1/submissions", status_code=202)
     def submit(batch: SubmissionBatch) -> dict:
         accepted: list[str] = []
         duplicates: list[str] = []
         for sub in batch.submissions:
+            if metrics is not None:
+                metrics.inc("submissions_received")
             if wal_root is not None:
                 # Write-ahead: append to the local WAL BEFORE the store insert.
                 # A crash between the two is recoverable via replay_into_store.
