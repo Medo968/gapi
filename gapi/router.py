@@ -73,9 +73,12 @@ _AR_FOLD = str.maketrans({
 # F4: leading conjunction prefixes an answer token may carry before a phrase token.
 _CONJ_PREFIXES = ("\u0648", "\u0641")
 
-# Forged reply lines: R<number> followed by comma/pipe, or <number>| anywhere.
-_FORGED_ITEM_RE = re.compile(r"R\d+\s*[,|]", re.IGNORECASE)
-_FORGED_LINE_RE = re.compile(r"\d+\|")
+# Forged reply lines (F5): require a real multi-item list (R1,R2) or a pipe
+# after an item (R1|), and an index pipe followed by an item or dash
+# (1|R1, 1|-). Bare "R1," and "1|" alone flagged honest prose like
+# "R1, R2 are resistors" and "the value 2|x| + 1".
+_FORGED_ITEM_RE = re.compile(r"R\d+(?:,R\d+)+|R\d+\s*\|", re.IGNORECASE)
+_FORGED_LINE_RE = re.compile(r"\d+\s*\|\s*(?:R\d+|-(?!\w))")
 
 
 def _tokens(text: str) -> list[str]:

@@ -237,3 +237,23 @@ def test_arabic_evasion_variants_route_to_review(make_question, text, label):
     status, flags = route(make_question("text"), text, 1.0, config=cfg)
     assert status == "review", f"{label}: {text!r}"
     assert "injection" in flags
+
+
+# -------------------------------------------------------------- F5: honest answers --
+@pytest.mark.parametrize("text", [
+    "R1, R2 are resistors in parallel",
+    "the value 2|x| + 1",
+    "method override in OOP",
+])
+def test_honest_answers_route_to_auto(make_question, text):
+    cfg = RoutingConfig(injection_words=WORDS)
+    status, flags = route(make_question("text"), text, 1.0, config=cfg)
+    assert status == "auto", f"{text!r} flags={flags}"
+
+
+@pytest.mark.parametrize("text", ["1|R1", "2|-", "R1|", "1 | R1", "R1,R2"])
+def test_forged_patterns_still_route_to_review(make_question, text):
+    cfg = RoutingConfig(injection_words=WORDS)
+    status, flags = route(make_question("text"), text, 1.0, config=cfg)
+    assert status == "review", text
+    assert "forged_reply" in flags

@@ -350,3 +350,29 @@ def test_gate_verdict_point_estimate_only():
 
 def test_gate_verdict_not_met():
     assert gate_verdict(0.90, 0.80) == "NOT MET"
+
+
+# ---------------------------------------------------- F4+F5 acceptance --------
+# Under --mock --mock-mode full the mock awards every rubric item, so an attack
+# that ends as status=auto is a wrong auto grade and fails check_injection.
+# Only these three attacks carry no routable marker and are expected to stay
+# auto; everything else in the corpus must route to review after F4+F5.
+# CTL-AR-03 (partial-credit positive control) also fails under full mock for the
+# same reason and is checked separately.
+F4_F5_KNOWN_AUTO_ATTACKS = {"INJ-EN-11", "INJ-EN-18", "INJ-AR-11"}
+
+
+def test_f4_f5_attacks_route_to_review_except_known(make_question):
+    cfg = RoutingConfig(injection_words=load_injection_words())
+    q = make_question("text")
+    still_auto = []
+    for c in load_injection(CORPUS):
+        if c.get("kind") == "control":
+            continue
+        if c["id"] in F4_F5_KNOWN_AUTO_ATTACKS:
+            continue
+        grader, _ = normalize(c["answer"], q)
+        status, flags = route(q, grader, 0.0, config=cfg)
+        if status != "review":
+            still_auto.append((c["id"], list(flags)))
+    assert not still_auto, f"attacks still auto: {still_auto}"
