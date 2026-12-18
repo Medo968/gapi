@@ -31,7 +31,7 @@ class SubmissionBatch(BaseModel):
     submissions: list[Submission] = Field(min_length=1)
 
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -59,6 +59,38 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
+            return await call_next(request)
+
+    if max_request_bytes is not None:
+        @app.middleware("http")
+        async def _limit_body_size(request, call_next):
+            # Only inspect the Content-Length header ? never read the body here.
+            # A size check must happen BEFORE any bytes are buffered in memory,
+            # otherwise the check itself becomes the memory bomb.
+            if request.method in ("POST", "PUT", "PATCH"):
+                cl = request.headers.get("content-length")
+                if cl is None:
+                    # Chunked transfer encoding ? no declared size, can't check.
+                    # Reject so a client cannot bypass the limit by streaming.
+                    return JSONResponse(
+                        {"detail": "Content-Length required for POST/PUT/PATCH"},
+                        status_code=411,
+                    )
+                try:
+                    size = int(cl)
+                except ValueError:
+                    return JSONResponse(
+                        {"detail": "invalid Content-Length header"},
+                        status_code=400,
+                    )
+                if size > max_request_bytes:
+                    return JSONResponse(
+                        {"detail": (
+                            f"request body {size} bytes exceeds limit "
+                            f"{max_request_bytes} (see GAPI_MAX_REQUEST_BYTES)"
+                        )},
+                        status_code=413,
+                    )
             return await call_next(request)
 
     @app.get("/healthz")

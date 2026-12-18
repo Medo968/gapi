@@ -53,6 +53,7 @@ class Settings:
     provider_only: str
     api_token: str | None
     require_auth: bool
+    max_request_bytes: int
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -126,6 +127,12 @@ class Settings:
                 "a mock must not grade real students"
             )
 
+        max_request_bytes = _int_env(env, "GAPI_MAX_REQUEST_BYTES", 10_000_000)
+        if max_request_bytes <= 0:
+            raise ConfigError(
+                f"max_request_bytes must be > 0, got {max_request_bytes}"
+            )
+
         return cls(
             store_path=store_path,
             wal_root=wal_root,
@@ -141,6 +148,7 @@ class Settings:
             provider_only=provider_only,
             api_token=api_token,
             require_auth=require_auth,
+            max_request_bytes=max_request_bytes,
         )
 
 

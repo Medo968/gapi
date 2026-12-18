@@ -43,6 +43,7 @@ def build_app(settings: Settings) -> FastAPI:
         wal_root=settings.wal_root,
         api_token=settings.api_token if settings.require_auth else None,
         metrics=metrics,
+        max_request_bytes=settings.max_request_bytes,
     )
     app.state.store = store
     app.state.metrics = metrics
