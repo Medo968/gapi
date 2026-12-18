@@ -40,6 +40,7 @@ class PipelineConfig:
     batch_size: int = 20
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     allow_small: bool = False
+    max_answer_chars: int | None = None
 
     def __post_init__(self):
         if self.allow_small:
@@ -142,6 +143,24 @@ class Pipeline:
             # swallowed as review/llm_error. Propagate to the caller.
             raise
         except LLMError as exc:
+            if exc.status in (400, 413, 422):
+                # H2: a 400/413/422 is caused by specific answer(s), not the
+                # whole batch. Bisect to isolate the offender instead of
+                # poisoning every innocent answer with llm_error. Each half is
+                # a fresh batch (attempt 1); recursion ends at single answers.
+                if len(items) > 1:
+                    mid = len(items) // 2
+                    self._run_batch(items[:mid], results, attempt=1)
+                    self._run_batch(items[mid:], results, attempt=1)
+                    return
+                key, grader, _ = items[0]
+                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
+                results[key] = grade.model_copy(update={
+                    "status": "review",
+                    "tier": 3,
+                    "flags": list(grade.flags) + ["rejected_by_provider"],
+                })
+                return
             logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
             if attempt == 1:
                 self.retry_calls += 1
@@ -260,6 +279,23 @@ class Pipeline:
                 grade = self._grade_from_items("PENDING", grader, (), tier=1)
                 results[key] = grade
                 self._store(key, hash_form, grade)
+                emit_for_key(key)
+                continue
+            if (self.config.max_answer_chars is not None
+                    and len(grader) > self.config.max_answer_chars):
+                # H2: an oversized grader form never reaches the model. It is a
+                # deterministic review (tier 3, zero, empty items, flag too_long)
+                # and is never cached. on_grade still fires via emit_for_key.
+                grade = Grade(
+                    submission_id="PENDING", item_ids=[], score=0.0,
+                    max_score=self.question.max_score,
+                    reason="answer exceeds the configured length cap",
+                    tier=3, status="review", flags=["too_long"],
+                    model="local", provider="local",
+                    prompt_version=self.prompt_version,
+                    rubric_version=self.question.rubric_version,
+                )
+                results[key] = grade
                 emit_for_key(key)
                 continue
             pending.append((key, grader, hash_form))

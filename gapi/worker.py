@@ -64,6 +64,7 @@ def run_once(
     provider: str,
     batch_size: int = 20,
     cache: CacheStore | None = None,
+    max_answer_chars: int | None = None,
 ) -> RunStats:
     """Grade one round of pending submissions.
 
@@ -106,7 +107,7 @@ def run_once(
             question, client,
             model=model, provider=provider,
             cache=active_cache,
-            config=PipelineConfig(batch_size=batch_size),
+            config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars),
         )
         try:
             pipe.grade(subs, on_grade=store.save_grade)
@@ -123,7 +124,7 @@ def run_once(
                     question, client,
                     model=model, provider=provider,
                     cache=active_cache,
-                    config=PipelineConfig(batch_size=batch_size),
+                    config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars),
                 )
                 pipe.grade(subs, on_grade=store.save_grade)
             else:
@@ -142,6 +143,7 @@ def loop(
     provider: str,
     batch_size: int = 20,
     cache: CacheStore | None = None,
+    max_answer_chars: int | None = None,
     interval_s: float = 3600.0,
     sleep: Callable[[float], None] = time.sleep,
     iterations: int | None = None,
@@ -159,7 +161,7 @@ def loop(
         stats = run_once(
             store, questions, client_factory,
             model=model, provider=provider, batch_size=batch_size,
-            cache=active_cache,
+            cache=active_cache, max_answer_chars=max_answer_chars,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -230,6 +232,7 @@ def main(argv=None, env=None) -> int:
             store, questions, lambda _question: build_client(settings),
             model=settings.model, provider=settings.provider,
             batch_size=settings.batch_size, interval_s=settings.interval_s,
+            max_answer_chars=settings.max_answer_chars,
             iterations=1 if args.once else None,
         )
     except LLMFatalError as exc:
