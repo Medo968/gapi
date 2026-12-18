@@ -154,3 +154,28 @@ def test_provider_only_default():
 def test_provider_only_from_env():
     s = Settings.from_env({"GAPI_PROVIDER_ONLY": "sail-research"})
     assert s.provider_only == "sail-research"
+
+
+# ---- mock_mode (added for P2-19, decision #6) ----
+def test_mock_mode_default():
+    s = Settings.from_env({})
+    assert s.mock_mode == "dash"
+
+
+def test_mock_mode_full_allowed():
+    s = Settings.from_env({"GAPI_MOCK_MODE": "full"})
+    assert s.mock_mode == "full"
+
+
+def test_mock_mode_rejects_unknown():
+    with pytest.raises(ConfigError, match="mock_mode"):
+        Settings.from_env({"GAPI_MOCK_MODE": "generous"})
+
+
+def test_mock_mode_full_blocked_with_require_auth():
+    with pytest.raises(ConfigError, match="mock_mode"):
+        Settings.from_env({
+            "GAPI_MOCK_MODE": "full",
+            "GAPI_REQUIRE_AUTH": "true",
+            "GAPI_API_TOKEN": "secret",
+        })

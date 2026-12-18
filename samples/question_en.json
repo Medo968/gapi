@@ -1,6 +1,7 @@
 {
   "exam_id": "SAMPLE-EN",
   "question_id": "SAMPLE-EN-Q1",
+  "subject": "chemistry",
   "lang": "en",
   "text": "Explain why solid sodium chloride does not conduct electricity, but molten sodium chloride does.",
   "rubric_version": "v1",

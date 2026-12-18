@@ -195,3 +195,11 @@ def test_main_configures_logging(tmp_path, monkeypatch, make_question):
         env={"GAPI_STORE_PATH": str(tmp_path / "db"), "GAPI_PROVIDER": "mock"},
     )
     assert len(called) == 1
+
+
+# ---- build_client honours mock_mode ----
+def test_build_client_mock_honours_mode():
+    s = Settings.from_env({"GAPI_PROVIDER": "mock", "GAPI_MOCK_MODE": "full"})
+    c = build_client(s)
+    reply = c.complete("1|⟦x⟧")
+    assert "R1" in reply.text

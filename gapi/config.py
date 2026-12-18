@@ -43,6 +43,7 @@ class Settings:
     wal_root: str | None
     provider: str
     model: str
+    mock_mode: str
     openrouter_key: str | None
     batch_size: int
     interval_s: float
@@ -69,6 +70,12 @@ class Settings:
             )
 
         model = env.get("GAPI_MODEL") or _DEFAULT_MODEL_BY_PROVIDER[provider]
+
+        mock_mode = env.get("GAPI_MOCK_MODE") or "dash"
+        if mock_mode not in ("dash", "full"):
+            raise ConfigError(
+                f"mock_mode must be one of ('dash', 'full'), got {mock_mode!r}"
+            )
 
         raw_key = env.get("OPENROUTER_API_KEY") or ""
         if provider == "openrouter":
@@ -109,12 +116,18 @@ class Settings:
             raise ConfigError(
                 "require_auth=true requires api_token to be set (env GAPI_API_TOKEN)"
             )
+        if require_auth and mock_mode == "full":
+            raise ConfigError(
+                "mock_mode=full is blocked when require_auth=true: "
+                "a mock must not grade real students"
+            )
 
         return cls(
             store_path=store_path,
             wal_root=wal_root,
             provider=provider,
             model=model,
+            mock_mode=mock_mode,
             openrouter_key=openrouter_key,
             batch_size=batch_size,
             interval_s=interval_s,

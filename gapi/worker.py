@@ -147,7 +147,7 @@ def build_client(settings: Settings) -> LLMClient:
     request body pins the provider (allow_fallbacks=False is the default).
     """
     if settings.provider == "mock":
-        return MockClient()
+        return MockClient(mode=settings.mock_mode)
     if settings.provider == "ollama":
         return OllamaClient(model=settings.model)
     if settings.provider == "openrouter":

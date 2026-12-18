@@ -1,6 +1,7 @@
 {
   "exam_id": "SAMPLE-AR",
   "question_id": "SAMPLE-AR-Q1",
+  "subject": "chemistry",
   "lang": "ar",
   "text": "اكتب الصيغة الكيميائية للماء، ثم اذكر عدد ذرات الهيدروجين في الجزيء الواحد.",
   "rubric_version": "v1",
