@@ -1,0 +1,23 @@
+[Unit]
+Description=GAPI ingest API (Phase 2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gapi
+Group=gapi
+WorkingDirectory=/opt/gapi
+EnvironmentFile=/etc/gapi/api.env
+ExecStart=/opt/gapi/.venv/bin/python -m gapi.api --log-level INFO
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gapi
+
+[Install]
+WantedBy=multi-user.target

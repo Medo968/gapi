@@ -1,0 +1,19 @@
+[Unit]
+Description=GAPI hourly grader worker (one pass)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=gapi
+Group=gapi
+WorkingDirectory=/opt/gapi
+EnvironmentFile=/etc/gapi/worker.env
+ExecStart=/usr/bin/flock -n /run/lock/gapi-worker.lock /opt/gapi/.venv/bin/python -m gapi.worker --once --questions /etc/gapi/questions
+TimeoutStartSec=3600
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gapi /var/lib/gapi/wal

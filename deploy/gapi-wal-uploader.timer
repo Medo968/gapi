@@ -1,0 +1,10 @@
+[Unit]
+Description=GAPI WAL uploader timer (every minute)
+
+[Timer]
+OnCalendar=*:0/1
+Persistent=true
+Unit=gapi-wal-uploader.service
+
+[Install]
+WantedBy=timers.target

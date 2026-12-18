@@ -1,0 +1,10 @@
+[Unit]
+Description=GAPI hourly grader worker timer
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=gapi-worker.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=GAPI WAL uploader (one pass)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=gapi
+Group=gapi
+WorkingDirectory=/opt/gapi
+EnvironmentFile=/etc/gapi/api.env
+ExecStart=/opt/gapi/.venv/bin/python -m gapi.wal_uploader --once
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/gapi/wal /var/lib/gapi/wal-storage
