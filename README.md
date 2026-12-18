@@ -25,7 +25,7 @@ No API server, queue, Redis, Postgres, Docker, UI or tenancy (those are phases 2
 Phase 1 grading core: T0-T8, C1-C8, F1-F7, G1-G6 done.
 Phase 2 server layer: P2-1..P2-24 done.
 Test suite (offline): 1051 passed, 1 xfailed.
-Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 ? pricing unverified until a live smoke run confirms it (see `LIVE_RUNBOOK.md`).
+Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified until a live smoke run confirms it (see `LIVE_RUNBOOK.md`).
 C9 (live smoke) blocked: no key in the repo, spending requires Medo.
 No accuracy claim is possible: the repo ships no real teacher gold set.
 Phase 2 complete: store (SQLite + Postgres), FastAPI ingest, hourly worker,

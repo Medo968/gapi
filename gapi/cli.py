@@ -21,6 +21,7 @@ from pathlib import Path
 from .cache import InMemoryCache
 from .llm import (
     LLMFatalError,
+    OLLAMA_URL,
     MockClient,
     OllamaClient,
     OpenRouterClient,
