@@ -32,7 +32,7 @@ from .llm import (
 )
 from .observability import configure_logging
 from .pipeline import Pipeline, PipelineConfig
-from .rubric import load_question
+from .rubric import load_question, load_questions
 from .schema import Question
 from .store import SubmissionStore, open_cache, open_store
 
@@ -190,33 +190,6 @@ def build_client(settings: Settings) -> LLMClient:
             provider_only=(settings.provider_only,),
         )
     raise ValueError(f"unknown provider {settings.provider!r}")
-
-
-def load_questions(path) -> dict[str, Question]:
-    """Load one question from a JSON file, or all *.json from a directory.
-
-    Raises ValueError on a missing path, an empty directory, or a duplicate
-    question_id.
-    """
-    p = Path(path)
-    if not p.exists():
-        raise ValueError(f"questions path does not exist: {p}")
-    if p.is_file():
-        paths = [p]
-    elif p.is_dir():
-        paths = sorted(p.glob("*.json"))
-        if not paths:
-            raise ValueError(f"no question files in directory: {p}")
-    else:
-        raise ValueError(f"questions path is neither a file nor a directory: {p}")
-
-    out: dict[str, Question] = {}
-    for qpath in paths:
-        q = load_question(qpath)
-        if q.question_id in out:
-            raise ValueError(f"duplicate question_id {q.question_id!r}")
-        out[q.question_id] = q
-    return out
 
 
 def main(argv=None, env=None) -> int:

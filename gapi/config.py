@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping
 
 from .llm import (
@@ -55,6 +56,9 @@ class Settings:
     api_token: str | None
     require_auth: bool
     max_request_bytes: int
+    max_answer_chars: int
+    max_batch_items: int
+    questions: str | None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -139,6 +143,25 @@ class Settings:
                 f"max_request_bytes must be > 0, got {max_request_bytes}"
             )
 
+        max_answer_chars = _int_env(env, "GAPI_MAX_ANSWER_CHARS", 8000)
+        if not 1 <= max_answer_chars <= 100000:
+            raise ConfigError(
+                f"max_answer_chars must be 1..100000, got {max_answer_chars}"
+            )
+
+        max_batch_items = max_batch_items_from_env(env)
+
+        raw_questions = env.get("GAPI_QUESTIONS")
+        questions = raw_questions if raw_questions else None
+        if questions is not None:
+            qp = Path(questions)
+            if not qp.exists():
+                raise ConfigError(f"questions path does not exist: {qp}")
+            if not (qp.is_file() or qp.is_dir()):
+                raise ConfigError(
+                    f"questions path is neither a file nor a directory: {qp}"
+                )
+
         return cls(
             store_path=store_path,
             wal_root=wal_root,
@@ -156,6 +179,9 @@ class Settings:
             api_token=api_token,
             require_auth=require_auth,
             max_request_bytes=max_request_bytes,
+            max_answer_chars=max_answer_chars,
+            max_batch_items=max_batch_items,
+            questions=questions,
         )
 
 
@@ -184,3 +210,17 @@ def _bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
     if not raw:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def max_batch_items_from_env(env=None):
+    """Read and validate GAPI_MAX_BATCH_ITEMS (1..10000, default 1000).
+
+    Shared by Settings.from_env and the SubmissionBatch request validator so
+    the batch cap has one source of truth.
+    """
+    if env is None:
+        env = os.environ
+    n = _int_env(env, "GAPI_MAX_BATCH_ITEMS", 1000)
+    if not 1 <= n <= 10000:
+        raise ConfigError(f"max_batch_items must be 1..10000, got {n}")
+    return n

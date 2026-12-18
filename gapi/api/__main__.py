@@ -23,6 +23,7 @@ from ..config import ConfigError, Settings
 from ..observability import Metrics, configure_logging
 from ..store import open_store
 from ..wal import replay_on_startup
+from ..rubric import load_questions
 from . import create_app
 
 
@@ -38,12 +39,17 @@ def build_app(settings: Settings) -> FastAPI:
     if settings.wal_root:
         replay_on_startup(settings.wal_root, store)
     metrics = Metrics()
+    known_question_ids = None
+    if settings.questions:
+        known_question_ids = set(load_questions(settings.questions))
     app = create_app(
         store,
         wal_root=settings.wal_root,
         api_token=settings.api_token if settings.require_auth else None,
         metrics=metrics,
         max_request_bytes=settings.max_request_bytes,
+        max_answer_chars=settings.max_answer_chars,
+        known_question_ids=known_question_ids,
     )
     app.state.store = store
     app.state.metrics = metrics
