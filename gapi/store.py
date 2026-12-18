@@ -74,16 +74,55 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+# Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
+# H4/H5/H8/H9/H10 APPEND new numbered migrations; never edit an applied one.
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, SCHEMA_STATEMENTS),
+)
+
+_SCHEMA_MIGRATIONS_DDL = (
+    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+    "version INTEGER PRIMARY KEY, "
+    "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+)
+
+
 def apply_migrations(conn) -> None:
-    """Apply all schema statements. Idempotent. Accepts any DB-API 2.0
-    connection (sqlite3, psycopg, ...)."""
+    """Idempotent migration runner (sqlite3). Each migration runs in one
+    transaction; a failure rolls it back and leaves the recorded version
+    unchanged. A pre-migration database (submissions table present, no
+    schema_migrations rows) is recorded at version 1 without recreating anything.
+    """
+    old_isolation = conn.isolation_level
+    conn.isolation_level = None  # explicit transactions; SQLite DDL is transactional
     cur = conn.cursor()
     try:
-        for stmt in SCHEMA_STATEMENTS:
-            cur.execute(stmt)
-        conn.commit()
+        cur.execute(_SCHEMA_MIGRATIONS_DDL)
+        applied = {r[0] for r in cur.execute("SELECT version FROM schema_migrations").fetchall()}
+        if not applied:
+            legacy = cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='submissions'"
+            ).fetchone() is not None
+            if legacy:
+                cur.execute("BEGIN")
+                cur.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+                cur.execute("COMMIT")
+                applied.add(1)
+        for version, statements in MIGRATIONS:
+            if version in applied:
+                continue
+            cur.execute("BEGIN")
+            try:
+                for stmt in statements:
+                    cur.execute(stmt)
+                cur.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
     finally:
         cur.close()
+        conn.isolation_level = old_isolation
 
 
 # ------------------------------------------------------------ protocol ----

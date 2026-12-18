@@ -61,12 +61,45 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+PG_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, PG_SCHEMA_STATEMENTS),
+)
+
+_PG_SCHEMA_MIGRATIONS_DDL = (
+    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+    "version INTEGER PRIMARY KEY, "
+    "applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+)
+
+
 def apply_pg_migrations(conn) -> None:
-    """Apply all schema statements. Idempotent. Accepts a psycopg 3 connection."""
+    """Idempotent migration runner (psycopg 3). Each migration runs in one
+    transaction; a failure rolls it back and leaves the version unchanged. A
+    pre-migration database is recorded at version 1 without recreating anything.
+    """
     with conn.cursor() as cur:
-        for stmt in PG_SCHEMA_STATEMENTS:
-            cur.execute(stmt)
+        cur.execute(_PG_SCHEMA_MIGRATIONS_DDL)
+        cur.execute("SELECT version FROM schema_migrations")
+        applied = {r[0] for r in cur.fetchall()}
+        if not applied:
+            cur.execute("SELECT to_regclass('public.submissions')")
+            legacy = cur.fetchone()[0] is not None
+            if legacy:
+                cur.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+                applied.add(1)
     conn.commit()
+    for version, statements in PG_MIGRATIONS:
+        if version in applied:
+            continue
+        try:
+            with conn.cursor() as cur:
+                for stmt in statements:
+                    cur.execute(stmt)
+                cur.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (version,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 class PgStore:
