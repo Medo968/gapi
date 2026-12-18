@@ -110,7 +110,7 @@ def test_upload_marks_files_uploaded(tmp_path):
     assert not (tmp_path / "wal-2026121714.jsonl").exists()
     key = uploaded[0]
     assert backend.exists(key)
-    assert b"S1" in backend.download(key)
+    assert b"S1" in backend.get(key)
 
 
 def test_upload_is_idempotent(tmp_path):

@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from ..config import ConfigError, Settings
 from ..observability import Metrics, configure_logging
 from ..store import open_store
+from ..wal import replay_on_startup
 from . import create_app
 
 
@@ -34,6 +35,8 @@ def build_app(settings: Settings) -> FastAPI:
     tests and shutdown can reach them.
     """
     store = open_store(settings.store_path)
+    if settings.wal_root:
+        replay_on_startup(settings.wal_root, store)
     metrics = Metrics()
     app = create_app(
         store,

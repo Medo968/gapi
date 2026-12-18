@@ -9,11 +9,15 @@ SubmissionStore after a crash.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .schema import Submission
+
+logger = logging.getLogger("gapi.wal")
 
 
 def _bucket_from_path(p: Path) -> str:
@@ -81,3 +85,35 @@ def replay_into_store(root, store) -> int:
             if store.enqueue(sub):
                 n += 1
     return n
+
+def upload_loop(root, backend, *, interval_s, now_bucket_fn, sleep=time.sleep, iterations=None):
+    """Repeating uploader: every interval_s, calls upload_closed_files.
+
+    Per-iteration exceptions are logged and swallowed so a transient backend
+    error does not kill the loop; the next iteration retries. iterations=None
+    runs forever (production); iterations=N runs N rounds and returns (tests).
+    """
+    from .storage import upload_closed_files
+
+    done = 0
+    while True:
+        try:
+            upload_closed_files(root, backend, now_bucket=now_bucket_fn())
+        except Exception:
+            logger.exception("upload_closed_files failed; continuing")
+        done += 1
+        if iterations is not None and done >= iterations:
+            return
+        sleep(interval_s)
+
+
+def replay_on_startup(wal_root, store) -> int:
+    """Replay any unuploaded WAL files into the store.
+
+    Called by api.__main__.build_app after open_store, before accepting traffic.
+    Returns the number of newly enqueued submissions. None wal_root -> 0.
+    """
+    if wal_root is None:
+        return 0
+    return replay_into_store(wal_root, store)
+
