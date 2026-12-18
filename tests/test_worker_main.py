@@ -199,7 +199,10 @@ def test_main_configures_logging(tmp_path, monkeypatch, make_question):
 
 # ---- build_client honours mock_mode ----
 def test_build_client_mock_honours_mode():
+    # MockClient(mode="full") awards items by reading rubric lines (- R<n> [...])
+    # out of the prompt -- so the test prompt must include them.
     s = Settings.from_env({"GAPI_PROVIDER": "mock", "GAPI_MOCK_MODE": "full"})
     c = build_client(s)
-    reply = c.complete("1|⟦x⟧")
+    prompt = "- R1 [1] first item\n- R2 [0.5] second item\n1|\u27e6x\u27e7"
+    reply = c.complete(prompt)
     assert "R1" in reply.text
