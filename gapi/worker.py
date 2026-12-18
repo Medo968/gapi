@@ -21,8 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .cache import CacheStore, InMemoryCache
-from .cache_store import SqliteCacheStore
+from .cache import CacheStore
 from .config import ConfigError, Settings
 from .llm import (
     LLMClient,
@@ -35,7 +34,7 @@ from .observability import configure_logging
 from .pipeline import Pipeline, PipelineConfig
 from .rubric import load_question
 from .schema import Question
-from .store import SqliteStore, SubmissionStore, apply_migrations
+from .store import SubmissionStore, open_cache, open_store
 
 logger = logging.getLogger("gapi.worker")
 
@@ -45,19 +44,6 @@ class RunStats:
     questions: int = 0
     pending: int = 0
     graded: int = 0
-
-
-def _default_cache(store: SubmissionStore) -> CacheStore:
-    """Persistent cache if the store exposes a DB connection, else in-memory.
-
-    SqliteStore has .conn; InMemorySubmissionStore does not. A PostgresStore
-    would also expose .conn and get a SqliteCacheStore-equivalent for free
-    if its adapter accepts the connection.
-    """
-    conn = getattr(store, "conn", None)
-    if conn is not None:
-        return SqliteCacheStore(conn)
-    return InMemoryCache()
 
 
 def run_once(
@@ -80,7 +66,7 @@ def run_once(
     if not grouped:
         return RunStats()
 
-    active_cache = cache if cache is not None else _default_cache(store)
+    active_cache = cache if cache is not None else open_cache(store)
 
     n_questions = 0
     n_pending = 0
@@ -135,7 +121,7 @@ def loop(
     fatal provider error.
     """
     done = 0
-    active_cache = cache if cache is not None else _default_cache(store)
+    active_cache = cache if cache is not None else open_cache(store)
     while True:
         stats = run_once(
             store, questions, client_factory,
@@ -232,8 +218,7 @@ def main(argv=None, env=None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    store = SqliteStore(settings.store_path)
-    apply_migrations(store.conn)
+    store = open_store(settings.store_path)
     try:
         loop(
             store, questions, lambda _question: build_client(settings),

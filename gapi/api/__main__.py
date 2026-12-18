@@ -21,7 +21,7 @@ from fastapi import FastAPI
 
 from ..config import ConfigError, Settings
 from ..observability import Metrics, configure_logging
-from ..store import SqliteStore, apply_migrations
+from ..store import open_store
 from . import create_app
 
 
@@ -33,8 +33,7 @@ def build_app(settings: Settings) -> FastAPI:
     the /metrics endpoint. Attaches store/metrics/settings to app.state so
     tests and shutdown can reach them.
     """
-    store = SqliteStore(settings.store_path)
-    apply_migrations(store.conn)
+    store = open_store(settings.store_path)
     metrics = Metrics()
     app = create_app(
         store,

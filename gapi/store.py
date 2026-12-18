@@ -268,3 +268,43 @@ class SqliteStore:
             (submission_id,),
         ).fetchone()
         return row[0] if row else None
+
+
+# -------------------------------------------------- factory (P2-17) ------
+
+def open_store(url_or_path: str):
+    """Open a SubmissionStore from a path or URL.
+
+    Postgres URL (postgresql:// or postgres://) -> PgStore, migrations applied.
+    Anything else -> SqliteStore, migrations applied.
+    """
+    if url_or_path.startswith(("postgresql://", "postgres://")):
+        import psycopg
+        from .pg_store import PgStore, apply_pg_migrations
+        conn = psycopg.connect(url_or_path, autocommit=False)
+        apply_pg_migrations(conn)
+        return PgStore(conn)
+    s = SqliteStore(url_or_path)
+    apply_migrations(s.conn)
+    return s
+
+
+def open_cache(store):
+    """Return the CacheStore matching the SubmissionStore type.
+
+    PgStore -> PgCacheStore(conn)
+    SqliteStore -> SqliteCacheStore(conn)
+    Anything else (InMemorySubmissionStore, etc.) -> InMemoryCache()
+    """
+    from .cache import InMemoryCache
+    try:
+        from .pg_store import PgStore, PgCacheStore
+        if isinstance(store, PgStore):
+            return PgCacheStore(store.conn)
+    except ImportError:
+        pass
+    if isinstance(store, SqliteStore):
+        from .cache_store import SqliteCacheStore
+        return SqliteCacheStore(store.conn)
+    return InMemoryCache()
+

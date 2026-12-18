@@ -75,6 +75,9 @@ class PgStore:
     def __init__(self, conn) -> None:
         self.conn = conn
 
+    def close(self) -> None:
+        self.conn.close()
+
     def enqueue(self, submission: Submission) -> bool:
         with self.conn.cursor() as cur:
             cur.execute(
