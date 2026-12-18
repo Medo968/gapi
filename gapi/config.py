@@ -45,6 +45,7 @@ class Settings:
     provider: str
     model: str
     mock_mode: str
+    ollama_url: str
     openrouter_key: str | None
     batch_size: int
     interval_s: float
@@ -81,6 +82,11 @@ class Settings:
             raise ConfigError(
                 f"mock_mode must be one of ('dash', 'full'), got {mock_mode!r}"
             )
+
+        ollama_url = env.get("GAPI_OLLAMA_URL") or "http://127.0.0.1:11434"
+
+
+
 
         raw_key = env.get("OPENROUTER_API_KEY") or ""
         if provider == "openrouter":
@@ -140,6 +146,7 @@ class Settings:
             provider=provider,
             model=model,
             mock_mode=mock_mode,
+            ollama_url=ollama_url,
             openrouter_key=openrouter_key,
             batch_size=batch_size,
             interval_s=interval_s,

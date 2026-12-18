@@ -95,9 +95,10 @@ def make_client(args):
         return MockClient(mode=args.mock_mode), "mock", "mock"
     if args.provider == "ollama":
         model = resolve_ollama_model(args.model)
-        return OllamaClient(model=model, num_ctx=args.num_ctx), model, "ollama"
+        base_url = os.environ.get("GAPI_OLLAMA_URL") or OLLAMA_URL
+        return (OllamaClient(model=model, num_ctx=args.num_ctx, base_url=base_url),
+                model, "ollama")
     if args.provider == "openrouter":
-        import os
         key = os.environ.get("OPENROUTER_API_KEY", "")
         if not key or key.startswith("sk-or-..."):
             raise CliError("OPENROUTER_API_KEY is unset or still the placeholder")

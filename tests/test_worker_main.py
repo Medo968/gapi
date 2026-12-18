@@ -206,3 +206,14 @@ def test_build_client_mock_honours_mode():
     prompt = "- R1 [1] first item\n- R2 [0.5] second item\n1|\u27e6x\u27e7"
     reply = c.complete(prompt)
     assert "R1" in reply.text
+
+
+def test_build_client_ollama_uses_base_url():
+    s = Settings.from_env({
+        "GAPI_PROVIDER": "ollama",
+        "GAPI_MODEL": "nanbeige4.3-3b:latest",
+        "GAPI_OLLAMA_URL": "http://192.168.100.14:11434",
+    })
+    c = build_client(s)
+    assert c.base_url == "http://192.168.100.14:11434"
+    assert c.model == "nanbeige4.3-3b:latest"

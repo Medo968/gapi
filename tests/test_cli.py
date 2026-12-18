@@ -161,3 +161,11 @@ def test_main_returns_2_on_bad_answers(tmp_path):
                  "--out", out, "--provider", "mock"])
     assert code == 2
     assert not Path(out).exists()
+
+
+def test_make_client_ollama_honours_env_url(monkeypatch):
+    monkeypatch.setenv("GAPI_OLLAMA_URL", "http://192.168.100.14:11434")
+    client, model, provider = make_client(argparse.Namespace(
+        provider="ollama", model="nanbeige4.3-3b:latest", num_ctx=8192))
+    assert provider == "ollama"
+    assert client.base_url == "http://192.168.100.14:11434"

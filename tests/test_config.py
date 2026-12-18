@@ -179,3 +179,13 @@ def test_mock_mode_full_blocked_with_require_auth():
             "GAPI_REQUIRE_AUTH": "true",
             "GAPI_API_TOKEN": "secret",
         })
+
+
+def test_ollama_url_default():
+    s = Settings.from_env({})
+    assert s.ollama_url == "http://127.0.0.1:11434"
+
+
+def test_ollama_url_from_env():
+    s = Settings.from_env({"GAPI_OLLAMA_URL": "http://192.168.100.14:11434"})
+    assert s.ollama_url == "http://192.168.100.14:11434"

@@ -182,7 +182,7 @@ def build_client(settings: Settings) -> LLMClient:
     if settings.provider == "mock":
         return MockClient(mode=settings.mock_mode)
     if settings.provider == "ollama":
-        return OllamaClient(model=settings.model)
+        return OllamaClient(model=settings.model, base_url=settings.ollama_url)
     if settings.provider == "openrouter":
         return OpenRouterClient(
             api_key=settings.openrouter_key,
