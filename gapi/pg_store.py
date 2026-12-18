@@ -1,0 +1,261 @@
+"""Phase 2 task 16 - Postgres store.
+
+PgStore implements SubmissionStore; PgCacheStore implements CacheStore; both
+share one psycopg 3 connection.
+
+Same logical schema as the SQLite store (gapi/store.py) but real Postgres types
+(BIGSERIAL, TIMESTAMPTZ, JSONB). Behaviour-compatible, not byte-identical: the
+app-level queries are the same and psycopg 3 returns JSONB columns as native
+Python lists/dicts, so no json.loads/loads needed on reads.
+
+Requires: psycopg[binary]>=3.1. Tests: pytest -m postgres (see tests/test_pg_store.py).
+"""
+
+from __future__ import annotations
+
+from psycopg.types.json import Jsonb
+
+from .schema import Grade, Submission
+
+
+PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS submissions (
+        id BIGSERIAL PRIMARY KEY,
+        submission_id TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL,
+        question_id TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_q_status "
+    "ON submissions(question_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS grades (
+        submission_id TEXT PRIMARY KEY,
+        item_ids JSONB NOT NULL,
+        score DOUBLE PRECISION NOT NULL,
+        max_score DOUBLE PRECISION NOT NULL,
+        reason TEXT NOT NULL,
+        tier INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        flags JSONB NOT NULL,
+        model TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        rubric_version TEXT NOT NULL,
+        graded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cache_entries (
+        key TEXT PRIMARY KEY,
+        hash_form TEXT NOT NULL,
+        grade_json JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+)
+
+
+def apply_pg_migrations(conn) -> None:
+    """Apply all schema statements. Idempotent. Accepts a psycopg 3 connection."""
+    with conn.cursor() as cur:
+        for stmt in PG_SCHEMA_STATEMENTS:
+            cur.execute(stmt)
+    conn.commit()
+
+
+class PgStore:
+    """SubmissionStore backed by a psycopg 3 connection."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def enqueue(self, submission: Submission) -> bool:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO submissions (submission_id, student_id, question_id, answer)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (submission_id) DO NOTHING
+                """,
+                (submission.submission_id, submission.student_id,
+                 submission.question_id, submission.answer),
+            )
+            inserted = cur.rowcount == 1
+        self.conn.commit()
+        return inserted
+
+    def pending(self, question_id: str | None = None, *,
+                limit: int | None = None) -> list[Submission]:
+        sql = (
+            "SELECT submission_id, student_id, question_id, answer "
+            "FROM submissions WHERE status = 'pending'"
+        )
+        params: list = []
+        if question_id is not None:
+            sql += " AND question_id = %s"
+            params.append(question_id)
+        sql += " ORDER BY id ASC"
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [
+            Submission(
+                submission_id=r[0], student_id=r[1],
+                question_id=r[2], answer=r[3],
+            )
+            for r in rows
+        ]
+
+    def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]:
+        grouped: dict[str, list[Submission]] = {}
+        for sub in self.pending(limit=limit):
+            grouped.setdefault(sub.question_id, []).append(sub)
+        return grouped
+
+    def save_grade(self, grade: Grade) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO grades
+                    (submission_id, item_ids, score, max_score, reason, tier,
+                     status, flags, model, provider, prompt_version, rubric_version)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (submission_id) DO UPDATE SET
+                    item_ids = EXCLUDED.item_ids,
+                    score = EXCLUDED.score,
+                    max_score = EXCLUDED.max_score,
+                    reason = EXCLUDED.reason,
+                    tier = EXCLUDED.tier,
+                    status = EXCLUDED.status,
+                    flags = EXCLUDED.flags,
+                    model = EXCLUDED.model,
+                    provider = EXCLUDED.provider,
+                    prompt_version = EXCLUDED.prompt_version,
+                    rubric_version = EXCLUDED.rubric_version,
+                    graded_at = NOW()
+                """,
+                (
+                    grade.submission_id,
+                    Jsonb(list(grade.item_ids)),
+                    grade.score,
+                    grade.max_score,
+                    grade.reason,
+                    grade.tier,
+                    grade.status,
+                    Jsonb(list(grade.flags)),
+                    grade.model,
+                    grade.provider,
+                    grade.prompt_version,
+                    grade.rubric_version,
+                ),
+            )
+            cur.execute(
+                "UPDATE submissions SET status = %s WHERE submission_id = %s",
+                (grade.status, grade.submission_id),
+            )
+        self.conn.commit()
+
+    def get_grade(self, submission_id: str) -> Grade | None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT submission_id, item_ids, score, max_score, reason, tier,
+                       status, flags, model, provider, prompt_version, rubric_version
+                FROM grades WHERE submission_id = %s
+                """,
+                (submission_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return Grade(
+            submission_id=row[0],
+            item_ids=list(row[1]),
+            score=row[2],
+            max_score=row[3],
+            reason=row[4],
+            tier=row[5],
+            status=row[6],
+            flags=list(row[7]),
+            model=row[8],
+            provider=row[9],
+            prompt_version=row[10],
+            rubric_version=row[11],
+        )
+
+    def get_status(self, submission_id: str) -> str | None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM submissions WHERE submission_id = %s",
+                (submission_id,),
+            )
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def ping(self) -> bool:
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+            return True
+        except Exception:
+            return False
+
+
+class PgCacheStore:
+    """CacheStore backed by a psycopg 3 connection."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def get(self, key: str, hash_form: str) -> Grade | None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT hash_form, grade_json FROM cache_entries WHERE key = %s",
+                (key,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        stored_hash, grade_json = row
+        if stored_hash != hash_form:
+            return None
+        return Grade.model_validate(grade_json)
+
+    def put(self, key: str, hash_form: str, grade: Grade) -> None:
+        if grade.status != "auto":
+            raise ValueError("review grades must not be written to the cache")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT hash_form FROM cache_entries WHERE key = %s",
+                (key,),
+            )
+            existing = cur.fetchone()
+            if existing is not None and existing[0] != hash_form:
+                return
+            cur.execute(
+                """
+                INSERT INTO cache_entries (key, hash_form, grade_json)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (key) DO UPDATE SET
+                    hash_form = EXCLUDED.hash_form,
+                    grade_json = EXCLUDED.grade_json
+                """,
+                (key, hash_form, Jsonb(grade.model_dump(mode="json"))),
+            )
+        self.conn.commit()
+
+    def __len__(self) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM cache_entries")
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
