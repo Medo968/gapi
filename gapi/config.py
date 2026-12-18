@@ -41,6 +41,7 @@ class ConfigError(ValueError):
 class Settings:
     store_path: str
     wal_root: str | None
+    storage_root: str | None
     provider: str
     model: str
     mock_mode: str
@@ -62,6 +63,9 @@ class Settings:
 
         raw_wal = env.get("GAPI_WAL_ROOT")
         wal_root = raw_wal if raw_wal else None
+
+        raw_stor = env.get("GAPI_STORAGE_ROOT")
+        storage_root = raw_stor if raw_stor else None
 
         provider = env.get("GAPI_PROVIDER") or "mock"
         if provider not in _PROVIDERS:
@@ -125,6 +129,7 @@ class Settings:
         return cls(
             store_path=store_path,
             wal_root=wal_root,
+            storage_root=storage_root,
             provider=provider,
             model=model,
             mock_mode=mock_mode,

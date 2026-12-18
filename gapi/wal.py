@@ -117,3 +117,6 @@ def replay_on_startup(wal_root, store) -> int:
         return 0
     return replay_into_store(wal_root, store)
 
+def current_bucket() -> str:
+    """Public alias for the current UTC hour bucket YYYYMMDDHH."""
+    return _current_bucket()
