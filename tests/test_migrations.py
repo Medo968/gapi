@@ -1,6 +1,6 @@
-"""H3 - SQLite schema migrations: version table, legacy detection, idempotency,
-transactional rollback. LEGACY_DDL is a literal copy of the Phase 2 schema
-(pasted, not imported) so the test survives later refactors. SYNTHETIC (rule 9).
+"""H3 - SQLite schema migrations. Assertions derive from store.MIGRATIONS so
+later tasks that append migrations do not need to edit this file.
+LEGACY_DDL is a literal copy of the Phase 2 schema. SYNTHETIC (rule 9).
 """
 from __future__ import annotations
 
@@ -63,11 +63,16 @@ def _tables(conn):
     return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
 
+def _expected():
+    return {v for v, _ in store_mod.MIGRATIONS}
+
+
 def test_fresh_db_records_version_1():
     conn = sqlite3.connect(":memory:")
     try:
         apply_migrations(conn)
-        assert _versions(conn) == {1}
+        assert 1 in _versions(conn)
+        assert _versions(conn) == _expected()
         assert {"submissions", "grades", "cache_entries", "schema_migrations"} <= _tables(conn)
         assert conn.execute("SELECT applied_at FROM schema_migrations WHERE version=1").fetchone()[0]
     finally:
@@ -84,7 +89,8 @@ def test_legacy_db_detected_and_recorded_without_recreation():
         conn.commit()
         assert "schema_migrations" not in _tables(conn)
         apply_migrations(conn)
-        assert _versions(conn) == {1}
+        assert 1 in _versions(conn)
+        assert _versions(conn) == _expected()
         assert conn.execute("SELECT submission_id, student_id, answer FROM submissions").fetchall() == [("S1", "STU", "a")]
     finally:
         conn.close()
@@ -98,7 +104,7 @@ def test_second_run_is_noop():
                      "VALUES ('S1', 'STU', 'Q1', 'a')")
         conn.commit()
         apply_migrations(conn)
-        assert _versions(conn) == {1}
+        assert _versions(conn) == _expected()
         assert conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0] == 1
     finally:
         conn.close()
@@ -108,12 +114,14 @@ def test_failing_migration_rolls_back_and_does_not_record(monkeypatch):
     conn = sqlite3.connect(":memory:")
     try:
         apply_migrations(conn)
-        bad = (2, ("CREATE TABLE rollback_probe (x INTEGER)", "INSERT INTO no_such_table VALUES (1)"))
-        existing = getattr(store_mod, "MIGRATIONS", ())
-        monkeypatch.setattr(store_mod, "MIGRATIONS", existing + (bad,), raising=False)
+        real = store_mod.MIGRATIONS
+        expected = {v for v, _ in real}
+        nxt = max(expected) + 1
+        bad = (nxt, ("CREATE TABLE rollback_probe (x INTEGER)", "INSERT INTO no_such_table VALUES (1)"))
+        monkeypatch.setattr(store_mod, "MIGRATIONS", real + (bad,))
         with pytest.raises(Exception):
             apply_migrations(conn)
-        assert _versions(conn) == {1}
+        assert _versions(conn) == expected
         assert "rollback_probe" not in _tables(conn)
     finally:
         conn.close()

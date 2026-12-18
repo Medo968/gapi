@@ -33,3 +33,12 @@ WAL durability (FileStorage + uploader), persistent cache, analytics CLI,
 config/auth/observability, request-size limit, PgStore reconnect, systemd units.
 See deploy/README.md for the two-server deployment and LIVE_RUNBOOK.md for Phase 1.
 Still open: live smoke test (needs API key); pricing unverified until then.
+
+## Tenancy (fix pass H4)
+
+With `GAPI_TENANT_AUTH=true`, requests are HMAC-signed per tenant and submission
+ids are namespaced as `<tenant_id>/<client_id>` at the API boundary only.
+Existing rows are NOT rewritten (no production data exists yet); ids without a
+prefix are treated as the `default` tenant. Tenant secrets are stored in the
+database in plain text because HMAC needs the raw secret; whether to encrypt
+them at rest is Medo's decision.

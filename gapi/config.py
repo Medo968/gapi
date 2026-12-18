@@ -59,6 +59,9 @@ class Settings:
     max_answer_chars: int
     max_batch_items: int
     questions: str | None
+    tenant_auth: bool
+    auth_skew_s: int
+    metrics_token: str | None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -162,6 +165,16 @@ class Settings:
                     f"questions path is neither a file nor a directory: {qp}"
                 )
 
+        tenant_auth = _bool_env(env, "GAPI_TENANT_AUTH", False)
+        auth_skew_s = _int_env(env, "GAPI_AUTH_SKEW_S", 300)
+        if auth_skew_s <= 0:
+            raise ConfigError(f"auth_skew_s must be > 0, got {auth_skew_s}")
+        metrics_token = env.get("GAPI_METRICS_TOKEN") or None
+        if tenant_auth and require_auth:
+            raise ConfigError(
+                "GAPI_TENANT_AUTH=true and GAPI_REQUIRE_AUTH=true are mutually exclusive"
+            )
+
         return cls(
             store_path=store_path,
             wal_root=wal_root,
@@ -182,6 +195,9 @@ class Settings:
             max_answer_chars=max_answer_chars,
             max_batch_items=max_batch_items,
             questions=questions,
+            tenant_auth=tenant_auth,
+            auth_skew_s=auth_skew_s,
+            metrics_token=metrics_token,
         )
 
 

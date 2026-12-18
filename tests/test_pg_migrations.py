@@ -1,4 +1,4 @@
-"""H3 - Postgres schema migrations. Mirrors test_migrations.py.
+"""H3 - Postgres schema migrations. Assertions derive from pg_store.PG_MIGRATIONS.
 Run: pytest -m postgres (needs GAPI_TEST_PG_URL); else the module is skipped.
 SYNTHETIC (rule 9).
 """
@@ -63,7 +63,7 @@ def clean_conn():
     import psycopg
     conn = psycopg.connect(os.environ["GAPI_TEST_PG_URL"], autocommit=False)
     with conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS schema_migrations, cache_entries, grades, submissions CASCADE")
+        cur.execute("DROP TABLE IF EXISTS schema_migrations, cache_entries, grades, submissions, tenants CASCADE")
     conn.commit()
     yield conn
     conn.close()
@@ -75,9 +75,14 @@ def _versions(conn):
         return {r[0] for r in cur.fetchall()}
 
 
+def _expected():
+    return {v for v, _ in pg_store_mod.PG_MIGRATIONS}
+
+
 def test_fresh_db_records_version_1(clean_conn):
     apply_pg_migrations(clean_conn)
-    assert _versions(clean_conn) == {1}
+    assert 1 in _versions(clean_conn)
+    assert _versions(clean_conn) == _expected()
 
 
 def test_legacy_db_detected_and_recorded(clean_conn):
@@ -88,7 +93,7 @@ def test_legacy_db_detected_and_recorded(clean_conn):
                     "VALUES ('S1', 'STU', 'Q1', 'a')")
     clean_conn.commit()
     apply_pg_migrations(clean_conn)
-    assert _versions(clean_conn) == {1}
+    assert _versions(clean_conn) == _expected()
     with clean_conn.cursor() as cur:
         cur.execute("SELECT submission_id, student_id, answer FROM submissions")
         assert cur.fetchall() == [("S1", "STU", "a")]
@@ -97,17 +102,19 @@ def test_legacy_db_detected_and_recorded(clean_conn):
 def test_second_run_is_noop(clean_conn):
     apply_pg_migrations(clean_conn)
     apply_pg_migrations(clean_conn)
-    assert _versions(clean_conn) == {1}
+    assert _versions(clean_conn) == _expected()
 
 
 def test_failing_migration_rolls_back_and_does_not_record(clean_conn, monkeypatch):
     apply_pg_migrations(clean_conn)
-    bad = (2, ("CREATE TABLE rollback_probe (x INTEGER)", "SELECT * FROM no_such_table_xyz"))
-    existing = getattr(pg_store_mod, "PG_MIGRATIONS", ())
-    monkeypatch.setattr(pg_store_mod, "PG_MIGRATIONS", existing + (bad,), raising=False)
+    real = pg_store_mod.PG_MIGRATIONS
+    expected = {v for v, _ in real}
+    nxt = max(expected) + 1
+    bad = (nxt, ("CREATE TABLE rollback_probe (x INTEGER)", "SELECT * FROM no_such_table_xyz"))
+    monkeypatch.setattr(pg_store_mod, "PG_MIGRATIONS", real + (bad,))
     with pytest.raises(Exception):
         apply_pg_migrations(clean_conn)
-    assert _versions(clean_conn) == {1}
+    assert _versions(clean_conn) == expected
     with clean_conn.cursor() as cur:
         cur.execute("SELECT to_regclass('public.rollback_probe')")
         assert cur.fetchone()[0] is None

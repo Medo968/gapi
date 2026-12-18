@@ -50,6 +50,9 @@ def build_app(settings: Settings) -> FastAPI:
         max_request_bytes=settings.max_request_bytes,
         max_answer_chars=settings.max_answer_chars,
         known_question_ids=known_question_ids,
+        tenant_auth=settings.tenant_auth,
+        auth_skew_s=settings.auth_skew_s,
+        metrics_token=settings.metrics_token,
     )
     app.state.store = store
     app.state.metrics = metrics

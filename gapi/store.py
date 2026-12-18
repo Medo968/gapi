@@ -25,6 +25,7 @@ import sqlite3
 from typing import Protocol, runtime_checkable
 
 from .schema import Grade, Submission
+from .tenants import Tenant, tenant_from_row
 
 
 # -------------------------------------------------------------- schema ----
@@ -74,10 +75,28 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+def _migration_2_sqlite(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS tenants ("
+        "tenant_id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+        "key_id TEXT UNIQUE NOT NULL, secret TEXT NOT NULL, "
+        "paused INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(submissions)").fetchall()}
+    if "tenant_id" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+    if "content_hash" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN content_hash TEXT")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_tenant ON submissions(tenant_id)")
+
+
 # Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
 # H4/H5/H8/H9/H10 APPEND new numbered migrations; never edit an applied one.
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+# A migration is either a tuple of SQL strings or a callable(cur).
+MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
+    (2, _migration_2_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -113,8 +132,11 @@ def apply_migrations(conn) -> None:
                 continue
             cur.execute("BEGIN")
             try:
-                for stmt in statements:
-                    cur.execute(stmt)
+                if callable(statements):
+                    statements(cur)
+                else:
+                    for stmt in statements:
+                        cur.execute(stmt)
                 cur.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                 cur.execute("COMMIT")
             except Exception:
@@ -130,6 +152,7 @@ def apply_migrations(conn) -> None:
 @runtime_checkable
 class SubmissionStore(Protocol):
     def enqueue(self, submission: Submission) -> bool: ...
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str: ...
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]: ...
     def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]: ...
@@ -148,6 +171,9 @@ class InMemorySubmissionStore:
         self._submissions: dict[str, Submission] = {}
         self._status: dict[str, str] = {}
         self._grades: dict[str, Grade] = {}
+        self._tenant: dict[str, str] = {}
+        self._hash: dict[str, str | None] = {}
+        self._tenants: dict[str, Tenant] = {}
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
@@ -155,6 +181,19 @@ class InMemorySubmissionStore:
         self._submissions[submission.submission_id] = submission
         self._status[submission.submission_id] = "pending"
         return True
+
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+        sid = submission.submission_id
+        if sid in self._submissions:
+            stored = self._hash.get(sid)
+            if stored is None or stored == content_hash:
+                return "duplicate"
+            return "conflict"
+        self._submissions[sid] = submission
+        self._status[sid] = "pending"
+        self._tenant[sid] = tenant_id
+        self._hash[sid] = content_hash
+        return "accepted"
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
@@ -191,6 +230,39 @@ class InMemorySubmissionStore:
     def close(self) -> None:  # symmetry with SqliteStore
         pass
 
+    def create_tenant(self, tenant_id: str, name: str, key_id: str, secret: str) -> Tenant:
+        if tenant_id in self._tenants:
+            raise ValueError(f"tenant already exists: {tenant_id}")
+        if any(t.key_id == key_id for t in self._tenants.values()):
+            raise ValueError(f"key_id already in use: {key_id}")
+        t = Tenant(tenant_id=tenant_id, name=name, key_id=key_id, secret=secret, paused=False)
+        self._tenants[tenant_id] = t
+        return t
+
+    def get_tenant(self, tenant_id: str) -> Tenant | None:
+        return self._tenants.get(tenant_id)
+
+    def get_tenant_by_key(self, key_id: str) -> Tenant | None:
+        for t in self._tenants.values():
+            if t.key_id == key_id:
+                return t
+        return None
+
+    def list_tenants(self) -> list[Tenant]:
+        return list(self._tenants.values())
+
+    def set_tenant_paused(self, tenant_id: str, paused: bool) -> None:
+        t = self._tenants.get(tenant_id)
+        if t is None:
+            raise KeyError(tenant_id)
+        self._tenants[tenant_id] = Tenant(t.tenant_id, t.name, t.key_id, t.secret, bool(paused), t.created_at)
+
+    def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
+        t = self._tenants.get(tenant_id)
+        if t is None:
+            raise KeyError(tenant_id)
+        self._tenants[tenant_id] = Tenant(t.tenant_id, t.name, t.key_id, new_secret, t.paused, t.created_at)
+
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -220,6 +292,27 @@ class SqliteStore:
         )
         self.conn.commit()
         return cur.rowcount == 1
+
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+        cur = self.conn.execute(
+            "INSERT INTO submissions "
+            "(submission_id, student_id, question_id, answer, tenant_id, content_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(submission_id) DO NOTHING",
+            (submission.submission_id, submission.student_id,
+             submission.question_id, submission.answer, tenant_id, content_hash),
+        )
+        if cur.rowcount == 1:
+            self.conn.commit()
+            return "accepted"
+        row = self.conn.execute(
+            "SELECT content_hash FROM submissions WHERE submission_id = ?",
+            (submission.submission_id,),
+        ).fetchone()
+        self.conn.commit()
+        stored = row[0] if row else None
+        if stored is None or stored == content_hash:
+            return "duplicate"
+        return "conflict"
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
@@ -307,6 +400,46 @@ class SqliteStore:
             (submission_id,),
         ).fetchone()
         return row[0] if row else None
+
+    def create_tenant(self, tenant_id: str, name: str, key_id: str, secret: str) -> Tenant:
+        self.conn.execute(
+            "INSERT INTO tenants (tenant_id, name, key_id, secret, paused) VALUES (?, ?, ?, ?, 0)",
+            (tenant_id, name, key_id, secret),
+        )
+        self.conn.commit()
+        return self.get_tenant(tenant_id)
+
+    def get_tenant(self, tenant_id: str) -> Tenant | None:
+        row = self.conn.execute(
+            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE tenant_id = ?",
+            (tenant_id,),
+        ).fetchone()
+        return tenant_from_row(row) if row else None
+
+    def get_tenant_by_key(self, key_id: str) -> Tenant | None:
+        row = self.conn.execute(
+            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE key_id = ?",
+            (key_id,),
+        ).fetchone()
+        return tenant_from_row(row) if row else None
+
+    def list_tenants(self) -> list[Tenant]:
+        rows = self.conn.execute(
+            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants ORDER BY tenant_id"
+        ).fetchall()
+        return [tenant_from_row(r) for r in rows]
+
+    def set_tenant_paused(self, tenant_id: str, paused: bool) -> None:
+        cur = self.conn.execute("UPDATE tenants SET paused = ? WHERE tenant_id = ?", (1 if paused else 0, tenant_id))
+        self.conn.commit()
+        if cur.rowcount == 0:
+            raise KeyError(tenant_id)
+
+    def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
+        cur = self.conn.execute("UPDATE tenants SET secret = ? WHERE tenant_id = ?", (new_secret, tenant_id))
+        self.conn.commit()
+        if cur.rowcount == 0:
+            raise KeyError(tenant_id)
 
 
 # -------------------------------------------------- factory (P2-17) ------

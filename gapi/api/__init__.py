@@ -15,7 +15,10 @@ SYNTHETIC test data only (rule 9).
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
+import hmac
+import logging
+
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -23,7 +26,12 @@ from ..auth import check_bearer
 from ..observability import Metrics, metrics_text
 from ..schema import Submission
 from ..store import SubmissionStore
+from ..tenant_auth import verify
+from ..tenants import Tenant, content_hash, namespaced
 from .. import wal as _wal
+
+logger = logging.getLogger("gapi.api")
+_DEFAULT_TENANT = Tenant(tenant_id="default", name="default", key_id="", secret="")
 
 
 class SubmissionBatch(BaseModel):
@@ -45,7 +53,7 @@ class SubmissionBatch(BaseModel):
         return v
 
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -59,6 +67,26 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     the WAL layer is skipped (tests / offline runs).
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
+
+    if not tenant_auth:
+        logger.warning(
+            "GAPI tenant auth is OFF: requests are not tenant-isolated (legacy mode)"
+        )
+
+    async def _current_tenant(request: Request) -> Tenant:
+        # Dependency (not middleware) so the handler can still read the body:
+        # request.body() caches the bytes for FastAPI's model parsing.
+        if not tenant_auth:
+            return _DEFAULT_TENANT
+        body = await request.body()
+        tenant = verify(
+            store, request.headers, request.method,
+            request.url.path, request.url.query, body, skew_s=auth_skew_s,
+        )
+        if tenant is None:
+            logger.warning("tenant auth failed for %s %s", request.method, request.url.path)
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return tenant
 
     if api_token is not None:
         @app.middleware("http")
@@ -119,7 +147,16 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
 
     if metrics is not None:
         @app.get("/metrics")
-        def metrics_endpoint():
+        def metrics_endpoint(request: Request):
+            if metrics_token is not None:
+                auth = request.headers.get("authorization")
+                ok = False
+                if auth:
+                    parts = auth.split(" ")
+                    if len(parts) == 2 and parts[0].lower() == "bearer":
+                        ok = hmac.compare_digest(parts[1], metrics_token)
+                if not ok:
+                    raise HTTPException(status_code=401, detail="unauthorized")
             return PlainTextResponse(
                 metrics_text(metrics),
                 media_type="text/plain; version=0.0.4",
@@ -129,50 +166,63 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     effective_max_answer_chars = 8000 if max_answer_chars is None else max_answer_chars
 
     @app.post("/v1/submissions", status_code=202)
-    def submit(batch: SubmissionBatch) -> dict:
+    def submit(batch: SubmissionBatch, tenant: Tenant = Depends(_current_tenant)) -> dict:
         accepted: list[str] = []
         duplicates: list[str] = []
+        conflicts: list[str] = []
         rejected: list[dict] = []
         for sub in batch.submissions:
             if metrics is not None:
                 metrics.inc("submissions_received")
-            # H1: validate BEFORE the WAL and the store. Rejected items never
-            # reach either, so they cost nothing and never sit pending. An
-            # empty answer is valid (it grades as zero).
+            client_id = sub.submission_id
+            # H1: validate BEFORE the WAL and the store. An empty answer is valid.
             if len(sub.answer) > effective_max_answer_chars:
-                rejected.append(
-                    {"submission_id": sub.submission_id, "reason": "answer_too_long"}
-                )
+                rejected.append({"submission_id": client_id, "reason": "answer_too_long"})
                 continue
             if known_question_ids is not None and sub.question_id not in known_question_ids:
-                rejected.append(
-                    {"submission_id": sub.submission_id, "reason": "unknown_question"}
-                )
+                rejected.append({"submission_id": client_id, "reason": "unknown_question"})
                 continue
-            if wal_root is not None:
-                # Write-ahead: append to the local WAL BEFORE the store insert.
-                # A crash between the two is recoverable via replay_into_store.
-                # Every POST is logged, including duplicates: the store's
-                # uniqueness check is what dedups, not the WAL.
-                _wal.append_submission(wal_root, sub)
-            if store.enqueue(sub):
-                accepted.append(sub.submission_id)
+            ch = content_hash(sub.student_id, sub.question_id, sub.answer)
+            if tenant_auth:
+                stored_id = namespaced(tenant.tenant_id, client_id)
+                stored_sub = Submission(
+                    submission_id=stored_id, student_id=sub.student_id,
+                    question_id=sub.question_id, answer=sub.answer,
+                )
+                if wal_root is not None:
+                    _wal.append_submission(wal_root, stored_sub, tenant_id=tenant.tenant_id, content_hash=ch)
+                status = store.enqueue_checked(stored_sub, tenant_id=tenant.tenant_id, content_hash=ch)
+                if status == "accepted":
+                    accepted.append(client_id)
+                elif status == "duplicate":
+                    duplicates.append(client_id)
+                else:
+                    conflicts.append(client_id)
             else:
-                duplicates.append(sub.submission_id)
-        return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
+                if wal_root is not None:
+                    _wal.append_submission(wal_root, sub, tenant_id="default", content_hash=ch)
+                if store.enqueue(sub):
+                    accepted.append(client_id)
+                else:
+                    duplicates.append(client_id)
+        return {"accepted": accepted, "duplicates": duplicates, "conflicts": conflicts, "rejected": rejected}
 
     @app.get("/v1/submissions/{submission_id}")
-    def submission_status(submission_id: str) -> dict:
-        status = store.get_status(submission_id)
+    def submission_status(submission_id: str, tenant: Tenant = Depends(_current_tenant)) -> dict:
+        stored_id = namespaced(tenant.tenant_id, submission_id) if tenant_auth else submission_id
+        status = store.get_status(stored_id)
         if status is None:
             raise HTTPException(status_code=404, detail="submission not found")
         return {"submission_id": submission_id, "status": status}
 
     @app.get("/v1/grades/{submission_id}")
-    def grade(submission_id: str) -> dict:
-        g = store.get_grade(submission_id)
+    def grade(submission_id: str, tenant: Tenant = Depends(_current_tenant)) -> dict:
+        stored_id = namespaced(tenant.tenant_id, submission_id) if tenant_auth else submission_id
+        g = store.get_grade(stored_id)
         if g is None:
             raise HTTPException(status_code=404, detail="grade not found")
-        return g.model_dump(mode="json")
+        out = g.model_dump(mode="json")
+        out["submission_id"] = submission_id
+        return out
 
     return app

@@ -16,6 +16,7 @@ from __future__ import annotations
 from psycopg.types.json import Jsonb
 
 from .schema import Grade, Submission
+from .tenants import Tenant, tenant_from_row
 
 
 PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -61,8 +62,22 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-PG_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+def _migration_2_pg(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS tenants ("
+        "tenant_id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+        "key_id TEXT UNIQUE NOT NULL, secret TEXT NOT NULL, "
+        "paused BOOLEAN NOT NULL DEFAULT false, "
+        "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+    cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'")
+    cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS content_hash TEXT")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_tenant ON submissions(tenant_id)")
+
+
+PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
+    (2, _migration_2_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -93,8 +108,11 @@ def apply_pg_migrations(conn) -> None:
             continue
         try:
             with conn.cursor() as cur:
-                for stmt in statements:
-                    cur.execute(stmt)
+                if callable(statements):
+                    statements(cur)
+                else:
+                    for stmt in statements:
+                        cur.execute(stmt)
                 cur.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (version,))
             conn.commit()
         except Exception:
@@ -143,6 +161,32 @@ class PgStore:
             inserted = cur.rowcount == 1
         self.conn.commit()
         return inserted
+
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO submissions (submission_id, student_id, question_id, answer, tenant_id, content_hash)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (submission_id) DO NOTHING
+                """,
+                (submission.submission_id, submission.student_id,
+                 submission.question_id, submission.answer, tenant_id, content_hash),
+            )
+            inserted = cur.rowcount == 1
+            if inserted:
+                self.conn.commit()
+                return "accepted"
+            cur.execute(
+                "SELECT content_hash FROM submissions WHERE submission_id = %s",
+                (submission.submission_id,),
+            )
+            row = cur.fetchone()
+        self.conn.commit()
+        stored = row[0] if row else None
+        if stored is None or stored == content_hash:
+            return "duplicate"
+        return "conflict"
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
@@ -263,6 +307,49 @@ class PgStore:
             return True
         except Exception:
             return False
+
+    def create_tenant(self, tenant_id: str, name: str, key_id: str, secret: str) -> Tenant:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tenants (tenant_id, name, key_id, secret, paused) VALUES (%s, %s, %s, %s, false)",
+                (tenant_id, name, key_id, secret),
+            )
+        self.conn.commit()
+        return self.get_tenant(tenant_id)
+
+    def get_tenant(self, tenant_id: str) -> Tenant | None:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE tenant_id = %s", (tenant_id,))
+            row = cur.fetchone()
+        return tenant_from_row(row) if row else None
+
+    def get_tenant_by_key(self, key_id: str) -> Tenant | None:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE key_id = %s", (key_id,))
+            row = cur.fetchone()
+        return tenant_from_row(row) if row else None
+
+    def list_tenants(self) -> list[Tenant]:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants ORDER BY tenant_id")
+            rows = cur.fetchall()
+        return [tenant_from_row(r) for r in rows]
+
+    def set_tenant_paused(self, tenant_id: str, paused: bool) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE tenants SET paused = %s WHERE tenant_id = %s", (bool(paused), tenant_id))
+            n = cur.rowcount
+        self.conn.commit()
+        if n == 0:
+            raise KeyError(tenant_id)
+
+    def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE tenants SET secret = %s WHERE tenant_id = %s", (new_secret, tenant_id))
+            n = cur.rowcount
+        self.conn.commit()
+        if n == 0:
+            raise KeyError(tenant_id)
 
 
 class PgCacheStore:

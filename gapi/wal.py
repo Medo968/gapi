@@ -31,7 +31,8 @@ def _current_bucket() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d%H")
 
 
-def append_submission(root, submission, *, hour_bucket: str | None = None) -> Path:
+def append_submission(root, submission, *, hour_bucket: str | None = None,
+                      tenant_id: str = "default", content_hash: str | None = None) -> Path:
     """Append one submission to the WAL file for the given hour bucket.
 
     Creates the directory if needed. fsync after every write so a crash does
@@ -46,6 +47,8 @@ def append_submission(root, submission, *, hour_bucket: str | None = None) -> Pa
         "student_id": submission.student_id,
         "question_id": submission.question_id,
         "answer": submission.answer,
+        "tenant_id": tenant_id,
+        "content_hash": content_hash,
     }, ensure_ascii=False) + "\n"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
@@ -78,11 +81,27 @@ def list_pending_wal_files(root) -> list[Path]:
 
 def replay_into_store(root, store) -> int:
     """Push every unuploaded WAL file back into the store. Returns the count
-    of newly enqueued submissions (duplicate submission_ids are ignored)."""
+    of newly accepted submissions. New WAL lines carry tenant_id/content_hash
+    and use enqueue_checked; old lines without them fall back to enqueue."""
     n = 0
     for path in list_pending_wal_files(root):
-        for sub in read_wal_file(path):
-            if store.enqueue(sub):
+        for line in Path(path).read_text("utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sub = Submission(
+                submission_id=row["submission_id"],
+                student_id=row["student_id"],
+                question_id=row["question_id"],
+                answer=row["answer"],
+            )
+            if "tenant_id" in row and hasattr(store, "enqueue_checked"):
+                status = store.enqueue_checked(
+                    sub, tenant_id=row["tenant_id"], content_hash=row.get("content_hash")
+                )
+                if status == "accepted":
+                    n += 1
+            elif store.enqueue(sub):
                 n += 1
     return n
 
