@@ -283,7 +283,7 @@ def open_store(url_or_path: str):
         from .pg_store import PgStore, apply_pg_migrations
         conn = psycopg.connect(url_or_path, autocommit=False)
         apply_pg_migrations(conn)
-        return PgStore(conn)
+        return PgStore(conn, dsn=url_or_path)
     s = SqliteStore(url_or_path)
     apply_migrations(s.conn)
     return s

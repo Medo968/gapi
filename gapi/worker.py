@@ -39,6 +39,15 @@ from .store import SubmissionStore, open_cache, open_store
 logger = logging.getLogger("gapi.worker")
 
 
+def _is_operational_error(exc: BaseException) -> bool:
+    """True if exc is a psycopg OperationalError (connection lost / unreachable)."""
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    return isinstance(exc, psycopg.OperationalError)
+
+
 @dataclass(frozen=True, slots=True)
 class RunStats:
     questions: int = 0
@@ -62,6 +71,14 @@ def run_once(
     configuration error (bad key, no credit, unknown model) - rows touched by
     that batch stay pending so they can be picked up after the key is fixed.
     """
+    # P2-23: if store ping fails, reconnect before we start.
+    if hasattr(store, "ping") and not store.ping():
+        if hasattr(store, "reconnect"):
+            logger.warning("worker: store ping failed; reconnecting")
+            store.reconnect()
+        else:
+            logger.warning("worker: store ping failed; no reconnect support")
+
     grouped = store.pending_grouped()
     if not grouped:
         return RunStats()
@@ -91,10 +108,26 @@ def run_once(
             cache=active_cache,
             config=PipelineConfig(batch_size=batch_size),
         )
-        # Pipeline.grade dedups identical normalized answers before chunking,
-        # so cross-submission duplicates in this hour share one LLM call.
-        # on_grade is called once per submission as it finishes.
-        pipe.grade(subs, on_grade=store.save_grade)
+        try:
+            pipe.grade(subs, on_grade=store.save_grade)
+        except Exception as exc:
+            if _is_operational_error(exc) and hasattr(store, "reconnect"):
+                logger.warning(
+                    "worker: OperationalError mid-batch (%s); reconnecting + retrying once",
+                    exc,
+                )
+                store.reconnect()
+                if cache is None:
+                    active_cache = open_cache(store)
+                pipe = Pipeline(
+                    question, client,
+                    model=model, provider=provider,
+                    cache=active_cache,
+                    config=PipelineConfig(batch_size=batch_size),
+                )
+                pipe.grade(subs, on_grade=store.save_grade)
+            else:
+                raise
         n_graded += len(subs)
 
     return RunStats(questions=n_questions, pending=n_pending, graded=n_graded)
@@ -229,6 +262,11 @@ def main(argv=None, env=None) -> int:
     except LLMFatalError as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 3
+    except Exception as exc:
+        if _is_operational_error(exc):
+            print(f"STORAGE FATAL: {exc}", file=sys.stderr)
+            return 4
+        raise
     finally:
         store.close()
     return 0

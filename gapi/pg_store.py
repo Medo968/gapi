@@ -72,11 +72,29 @@ def apply_pg_migrations(conn) -> None:
 class PgStore:
     """SubmissionStore backed by a psycopg 3 connection."""
 
-    def __init__(self, conn) -> None:
+    def __init__(self, conn, *, dsn: str | None = None) -> None:
         self.conn = conn
+        if dsn is not None:
+            self._dsn = dsn
+        else:
+            try:
+                self._dsn = conn.info.dsn
+            except Exception:
+                self._dsn = None
 
     def close(self) -> None:
         self.conn.close()
+
+    def reconnect(self) -> None:
+        """Close the current connection and open a fresh one against the saved DSN."""
+        if not self._dsn:
+            raise RuntimeError("PgStore.reconnect: no DSN available")
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        import psycopg
+        self.conn = psycopg.connect(self._dsn, autocommit=False)
 
     def enqueue(self, submission: Submission) -> bool:
         with self.conn.cursor() as cur:
