@@ -172,6 +172,12 @@ class Settings:
         if auth_skew_s <= 0:
             raise ConfigError(f"auth_skew_s must be > 0, got {auth_skew_s}")
         metrics_token = env.get("GAPI_METRICS_TOKEN") or None
+        pause_file = env.get("GAPI_PAUSE_FILE") or None
+        run_token_cap = _int_env(env, "GAPI_RUN_TOKEN_CAP", 0)
+        if run_token_cap < 0:
+            raise ConfigError(
+                f"run_token_cap must be >= 0, got {run_token_cap}"
+            )
         if tenant_auth and require_auth:
             raise ConfigError(
                 "GAPI_TENANT_AUTH=true and GAPI_REQUIRE_AUTH=true are mutually exclusive"
@@ -200,6 +206,8 @@ class Settings:
             tenant_auth=tenant_auth,
             auth_skew_s=auth_skew_s,
             metrics_token=metrics_token,
+            pause_file=pause_file,
+            run_token_cap=run_token_cap,
         )
 
 

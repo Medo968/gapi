@@ -53,7 +53,7 @@ class SubmissionBatch(BaseModel):
         return v
 
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -67,19 +67,6 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     the WAL layer is skipped (tests / offline runs).
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
-
-    if pause_file is not None:
-        @app.middleware("http")
-        async def _check_pause_file(request, call_next):
-            if request.method in ("POST", "PUT", "PATCH"):
-                import os
-                if os.path.exists(pause_file):
-                    return JSONResponse(
-                        {"detail": "global pause file present"},
-                        status_code=503,
-                        headers={"Retry-After": "60"},
-                    )
-            return await call_next(request)
 
     if pause_file is not None:
         @app.middleware("http")

@@ -13,6 +13,8 @@ everything review. This is the G2 contract end to end.
 
 from __future__ import annotations
 
+import os
+
 import argparse
 import logging
 import sys
@@ -149,6 +151,7 @@ def loop(
     interval_s: float = 3600.0,
     sleep: Callable[[float], None] = time.sleep,
     iterations: int | None = None,
+    pause_file: str | None = None,
 ) -> None:
     """Run run_once every interval_s seconds.
 
@@ -160,7 +163,7 @@ def loop(
     done = 0
     active_cache = cache if cache is not None else open_cache(store)
     while True:
-        if pause_file and __import__('os').path.exists(pause_file):
+        if pause_file and os.path.exists(pause_file):
             logger.warning("global pause file present; skipping iteration")
             sleep(interval_s)
             continue
