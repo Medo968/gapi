@@ -235,6 +235,55 @@ class PgStore:
             )
             return cur.fetchone() is not None
 
+
+    def enqueue_many_checked(self, items):
+        results = []
+        try:
+            for item in items:
+                if len(item) == 3:
+                    sub, tid, ch = item
+                    day = None; answer_chars = 0; max_answers = None; max_chars = None
+                else:
+                    sub, tid, ch, day, answer_chars, max_answers, max_chars = item
+                if day is not None and (max_answers is not None or max_chars is not None):
+                    if not self._submission_exists(sub.submission_id):
+                        if self._check_usage(tid, day, answer_chars, max_answers, max_chars):
+                            results.append("daily_limit")
+                            continue
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO submissions (submission_id, student_id, question_id, answer, tenant_id, content_hash) "
+                        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT(submission_id) DO NOTHING",
+                        (sub.submission_id, sub.student_id, sub.question_id, sub.answer, tid, ch),
+                    )
+                    n = cur.rowcount
+                if n == 1:
+                    results.append("accepted")
+                    if day is not None and (max_answers is not None or max_chars is not None):
+                        with self.conn.cursor() as cur:
+                            cur.execute(
+                                "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, 1, %s) "
+                                "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = tenant_usage.answers + 1, chars = tenant_usage.chars + excluded.chars",
+                                (tid, day, answer_chars),
+                            )
+                else:
+                    with self.conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT content_hash FROM submissions WHERE submission_id = %s",
+                            (sub.submission_id,),
+                        )
+                        row = cur.fetchone()
+                    stored = row[0] if row else None
+                    if stored is None or stored == ch:
+                        results.append("duplicate")
+                    else:
+                        results.append("conflict")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return results
+
     def _record_usage(self, tenant_id, day, chars):
         with self.conn.cursor() as cur:
             cur.execute(

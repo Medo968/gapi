@@ -207,11 +207,12 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         conflicts: list[str] = []
         rejected: list[dict] = []
         day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
+        # H1: validate all items BEFORE the WAL and the store.
+        valid = []
         for sub in batch.submissions:
             if metrics is not None:
                 metrics.inc("submissions_received")
             client_id = sub.submission_id
-            # H1: validate BEFORE the WAL and the store. An empty answer is valid.
             if len(sub.answer) > effective_max_answer_chars:
                 rejected.append({"submission_id": client_id, "reason": "answer_too_long"})
                 continue
@@ -219,35 +220,59 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                 rejected.append({"submission_id": client_id, "reason": "unknown_question"})
                 continue
             ch = content_hash(sub.student_id, sub.question_id, sub.answer)
+            valid.append((client_id, sub, ch))
+        # H6a: batch WAL (one fsync)
+        if valid and wal_root is not None:
+            wal_items = []
+            for cid, sub, ch in valid:
+                if tenant_auth:
+                    sid = namespaced(tenant.tenant_id, cid)
+                    tid = tenant.tenant_id
+                else:
+                    sid = sub.submission_id
+                    tid = "default"
+                wal_items.append({
+                    "submission_id": sid, "student_id": sub.student_id,
+                    "question_id": sub.question_id, "answer": sub.answer,
+                    "tenant_id": tid, "content_hash": ch,
+                })
+            _wal.append_submissions(wal_root, wal_items)
+        # H6a: batch store (one transaction); 503 on failure
+        if valid:
             if tenant_auth:
-                stored_id = namespaced(tenant.tenant_id, client_id)
-                stored_sub = Submission(
-                    submission_id=stored_id, student_id=sub.student_id,
-                    question_id=sub.question_id, answer=sub.answer,
-                )
-                if wal_root is not None:
-                    _wal.append_submission(wal_root, stored_sub, tenant_id=tenant.tenant_id, content_hash=ch)
-                status = store.enqueue_checked(
-                    stored_sub, tenant_id=tenant.tenant_id, content_hash=ch,
-                    day=day, answer_chars=len(sub.answer),
-                    max_answers=tenant.daily_answer_limit,
-                    max_chars=tenant.daily_char_limit,
-                )
-                if status == "accepted":
-                    accepted.append(client_id)
-                elif status == "duplicate":
-                    duplicates.append(client_id)
-                elif status == "daily_limit":
-                    rejected.append({"submission_id": client_id, "reason": "daily_limit"})
-                else:
-                    conflicts.append(client_id)
+                store_items = [
+                    (
+                        Submission(
+                            submission_id=namespaced(tenant.tenant_id, cid),
+                            student_id=sub.student_id,
+                            question_id=sub.question_id,
+                            answer=sub.answer,
+                        ),
+                        tenant.tenant_id, ch, day, len(sub.answer),
+                        tenant.daily_answer_limit, tenant.daily_char_limit,
+                    )
+                    for cid, sub, ch in valid
+                ]
             else:
-                if wal_root is not None:
-                    _wal.append_submission(wal_root, sub, tenant_id="default", content_hash=ch)
-                if store.enqueue(sub):
-                    accepted.append(client_id)
+                store_items = [(sub, "default", ch) for cid, sub, ch in valid]
+            try:
+                statuses = store.enqueue_many_checked(store_items)
+            except Exception as exc:
+                logger.exception("store enqueue failed after WAL: %s", exc)
+                return JSONResponse(
+                    {"detail": "store unavailable"},
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                )
+            for (cid, sub, ch), status in zip(valid, statuses):
+                if status == "accepted":
+                    accepted.append(cid)
+                elif status == "duplicate":
+                    duplicates.append(cid)
+                elif status == "daily_limit":
+                    rejected.append({"submission_id": cid, "reason": "daily_limit"})
                 else:
-                    duplicates.append(client_id)
+                    conflicts.append(cid)
         if rejected and not accepted:
             if all(r["reason"] == "daily_limit" for r in rejected):
                 now_dt = datetime.fromtimestamp(clock(), timezone.utc)

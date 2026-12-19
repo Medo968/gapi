@@ -266,6 +266,22 @@ class InMemorySubmissionStore:
     def _submission_exists(self, submission_id):
         return submission_id in self._submissions
 
+
+    def enqueue_many_checked(self, items):
+        results = []
+        for item in items:
+            if len(item) == 3:
+                sub, tid, ch = item
+                results.append(self.enqueue_checked(sub, tenant_id=tid, content_hash=ch))
+            else:
+                sub, tid, ch, day, answer_chars, max_answers, max_chars = item
+                results.append(self.enqueue_checked(
+                    sub, tenant_id=tid, content_hash=ch,
+                    day=day, answer_chars=answer_chars,
+                    max_answers=max_answers, max_chars=max_chars,
+                ))
+        return results
+
     def _record_usage(self, tenant_id, day, chars):
         if not hasattr(self, "_usage"):
             self._usage = {}
@@ -457,6 +473,49 @@ class SqliteStore:
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
+    def enqueue_many_checked(self, items):
+        results = []
+        try:
+            for item in items:
+                if len(item) == 3:
+                    sub, tid, ch = item
+                    day = None; answer_chars = 0; max_answers = None; max_chars = None
+                else:
+                    sub, tid, ch, day, answer_chars, max_answers, max_chars = item
+                if day is not None and (max_answers is not None or max_chars is not None):
+                    if not self._submission_exists(sub.submission_id):
+                        if self._check_usage(tid, day, answer_chars, max_answers, max_chars):
+                            results.append("daily_limit")
+                            continue
+                cur = self.conn.execute(
+                    "INSERT INTO submissions (submission_id, student_id, question_id, answer, tenant_id, content_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(submission_id) DO NOTHING",
+                    (sub.submission_id, sub.student_id, sub.question_id, sub.answer, tid, ch),
+                )
+                if cur.rowcount == 1:
+                    results.append("accepted")
+                    if day is not None and (max_answers is not None or max_chars is not None):
+                        self.conn.execute(
+                            "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (?, ?, 1, ?) "
+                            "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = answers + 1, chars = chars + excluded.chars",
+                            (tid, day, answer_chars),
+                        )
+                else:
+                    row = self.conn.execute(
+                        "SELECT content_hash FROM submissions WHERE submission_id = ?",
+                        (sub.submission_id,),
+                    ).fetchone()
+                    stored = row[0] if row else None
+                    if stored is None or stored == ch:
+                        results.append("duplicate")
+                    else:
+                        results.append("conflict")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return results
+
         sql = (
             "SELECT submission_id, student_id, question_id, answer "
             "FROM submissions WHERE status = 'pending'"

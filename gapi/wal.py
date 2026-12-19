@@ -168,3 +168,7 @@ def append_submissions_batch(root: str, submissions: list[dict], hour_bucket: st
 def current_bucket() -> str:
     """Public alias for the current UTC hour bucket YYYYMMDDHH."""
     return _current_bucket()
+
+def append_submissions(root, items, hour_bucket=None):
+    """Batch WAL write: one open, one write of all lines, one fsync."""
+    return append_submissions_batch(root, items, hour_bucket=hour_bucket)
