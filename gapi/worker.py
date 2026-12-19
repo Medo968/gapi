@@ -244,6 +244,9 @@ def main(argv=None, env=None) -> int:
             max_answer_chars=settings.max_answer_chars,
             iterations=1 if args.once else None,
         )
+    except BudgetExceeded as exc:
+        print(f"BUDGET: {exc}", file=sys.stderr)
+        return 5
     except LLMFatalError as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 3
