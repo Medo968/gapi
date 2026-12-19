@@ -159,6 +159,32 @@ class SubmissionStore(Protocol):
     def save_grade(self, grade: Grade) -> None: ...
     def get_grade(self, submission_id: str) -> Grade | None: ...
     def get_status(self, submission_id: str) -> str | None: ...
+
+def enqueue_batch(self, submissions: list) -> tuple[int, list]:
+    """Enqueue multiple submissions in a single transaction.
+    
+    Returns:
+        Tuple of (accepted_count, duplicate_ids)
+    """
+    accepted = 0
+    duplicates = []
+    
+    # Use a transaction for all inserts
+    with self.conn:
+        for submission in submissions:
+            try:
+                self.conn.execute(
+                    "INSERT INTO submissions (submission_id, student_id, question_id, answer) "
+                    "VALUES (?, ?, ?, ?)",
+                    (submission["submission_id"], submission["student_id"],
+                     submission["question_id"], submission["answer"])
+                )
+                accepted += 1
+            except sqlite3.IntegrityError:
+                duplicates.append(submission["submission_id"])
+    
+    return accepted, duplicates
+
     def ping(self) -> bool: ...
 
 

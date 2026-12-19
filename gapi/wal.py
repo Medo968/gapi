@@ -136,6 +136,35 @@ def replay_on_startup(wal_root, store) -> int:
         return 0
     return replay_into_store(wal_root, store)
 
+
+def append_submissions_batch(root: str, submissions: list[dict], hour_bucket: str = None) -> str:
+    """Append multiple submissions to WAL in a single batch operation.
+    
+    This is more efficient than calling append_submission multiple times
+    because it reduces the number of file operations and fsync calls.
+    """
+    if not submissions:
+        return None
+        
+    bucket = hour_bucket or get_current_hour_bucket()
+    wal_path = pathlib.Path(root) / f"wal_{bucket}.jsonl"
+    
+    lines = []
+    for sub in submissions:
+        lines.append(json.dumps({
+            "type": "submission",
+            "data": sub,
+            "timestamp": datetime.datetime.utcnow().isoformat()
+        }))
+    
+    # Single write operation for all submissions
+    with wal_path.open("a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    
+    return str(wal_path)
+
 def current_bucket() -> str:
     """Public alias for the current UTC hour bucket YYYYMMDDHH."""
     return _current_bucket()
