@@ -1,8 +1,7 @@
 """Tests for rate limiting and budget tracking."""
 import pytest
-import time
-from gapi.ratelimit import TokenBucket, Budget
-
+from gapi.ratelimit import TokenBucket
+from gapi.budget import Budget, BudgetExceeded
 
 class TestTokenBucket:
     def test_basic_allow(self):
@@ -15,6 +14,12 @@ class TestTokenBucket:
         result = tb.check(5)
         assert result > 0  # Should return wait time
     
+    def test_refill(self):
+        tb = TokenBucket(10.0, 5)
+        tb.check(5)
+        tb._refill() # Just call it to ensure no crash
+        assert tb.tokens <= 5.0
+
     def test_zero_rate(self):
         """Zero rate means no refill, but initial burst still works."""
         tb = TokenBucket(0.0, 5)

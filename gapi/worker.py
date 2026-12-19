@@ -30,6 +30,8 @@ from .llm import (
     OllamaClient,
     OpenRouterClient,
 )
+from .budget import Budget, BudgetExceeded
+from .budget import Budget, BudgetExceeded
 from .observability import configure_logging
 from .pipeline import Pipeline, PipelineConfig
 from .rubric import load_question, load_questions
@@ -158,6 +160,10 @@ def loop(
     done = 0
     active_cache = cache if cache is not None else open_cache(store)
     while True:
+        if pause_file and __import__('os').path.exists(pause_file):
+            logger.warning("global pause file present; skipping iteration")
+            sleep(interval_s)
+            continue
         stats = run_once(
             store, questions, client_factory,
             model=model, provider=provider, batch_size=batch_size,

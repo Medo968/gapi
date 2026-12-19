@@ -68,6 +68,32 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
 
+    if pause_file is not None:
+        @app.middleware("http")
+        async def _check_pause_file(request, call_next):
+            if request.method in ("POST", "PUT", "PATCH"):
+                import os
+                if os.path.exists(pause_file):
+                    return JSONResponse(
+                        {"detail": "global pause file present"},
+                        status_code=503,
+                        headers={"Retry-After": "60"},
+                    )
+            return await call_next(request)
+
+    if pause_file is not None:
+        @app.middleware("http")
+        async def _check_pause_file(request, call_next):
+            if request.method in ("POST", "PUT", "PATCH"):
+                import os
+                if os.path.exists(pause_file):
+                    return JSONResponse(
+                        {"detail": "global pause file present"},
+                        status_code=503,
+                        headers={"Retry-After": "60"},
+                    )
+            return await call_next(request)
+
     if not tenant_auth:
         logger.warning(
             "GAPI tenant auth is OFF: requests are not tenant-isolated (legacy mode)"

@@ -56,6 +56,8 @@ class Settings:
     api_token: str | None
     require_auth: bool
     max_request_bytes: int
+    pause_file: str | None
+    run_token_cap: int
     max_answer_chars: int
     max_batch_items: int
     questions: str | None

@@ -68,6 +68,7 @@ class Pipeline:
         config: PipelineConfig | None = None,
         prompt_version: str = PROMPT_VERSION,
         clock: Callable[[], datetime] | None = None,
+        budget: "Budget | None" = None,
     ):
         if not model or not provider:
             raise ValueError("model and provider are required for cache keying")
@@ -79,6 +80,8 @@ class Pipeline:
         self.config = config if config is not None else PipelineConfig()
         self.prompt_version = prompt_version
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.budget = budget
+        self.budget = budget
 
         self.calls = 0
         self.retry_calls = 0
@@ -136,8 +139,22 @@ class Pipeline:
     # -- batching ------------------------------------------------------------
     def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
         payload = build_payload(self.question, [g for _, g, _ in items])
+        if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
+            from .budget import BudgetExceeded
+            raise BudgetExceeded("run token cap reached")
+        if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
+            from .budget import BudgetExceeded
+            raise BudgetExceeded("run token cap reached")
         try:
             reply = self.client.complete(payload)
+            if self.budget is not None:
+                usage = getattr(reply, 'usage', None)
+                tokens = getattr(usage, 'total_tokens', 0) or 0
+                self.budget.record(tokens)
+            if self.budget is not None:
+                usage = getattr(reply, 'usage', None)
+                tokens = getattr(usage, 'total_tokens', 0) or 0
+                self.budget.record(tokens)
         except LLMFatalError:
             # G2: configuration errors must not be retried and must not be
             # swallowed as review/llm_error. Propagate to the caller.
