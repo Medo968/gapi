@@ -16,7 +16,7 @@ from __future__ import annotations
 from psycopg.types.json import Jsonb
 
 from .schema import Grade, Submission
-from .tenants import Tenant, tenant_from_row
+from .tenants import Tenant, tenant_from_row, _UNSET
 
 
 PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -75,9 +75,23 @@ def _migration_2_pg(cur) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_tenant ON submissions(tenant_id)")
 
 
+def _migration_3_pg(cur) -> None:
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS rate_per_s REAL")
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS burst INTEGER")
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS daily_answer_limit INTEGER")
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS daily_char_limit INTEGER")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS tenant_usage ("
+        "tenant_id TEXT NOT NULL, day TEXT NOT NULL, "
+        "answers INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (tenant_id, day))"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
+    (3, _migration_3_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -319,19 +333,19 @@ class PgStore:
 
     def get_tenant(self, tenant_id: str) -> Tenant | None:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE tenant_id = %s", (tenant_id,))
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants WHERE tenant_id = %s", (tenant_id,))
             row = cur.fetchone()
         return tenant_from_row(row) if row else None
 
     def get_tenant_by_key(self, key_id: str) -> Tenant | None:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE key_id = %s", (key_id,))
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants WHERE key_id = %s", (key_id,))
             row = cur.fetchone()
         return tenant_from_row(row) if row else None
 
     def list_tenants(self) -> list[Tenant]:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants ORDER BY tenant_id")
+            cur.execute("SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants ORDER BY tenant_id")
             rows = cur.fetchall()
         return [tenant_from_row(r) for r in rows]
 
@@ -346,6 +360,43 @@ class PgStore:
     def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
         with self.conn.cursor() as cur:
             cur.execute("UPDATE tenants SET secret = %s WHERE tenant_id = %s", (new_secret, tenant_id))
+            n = cur.rowcount
+        self.conn.commit()
+        if n == 0:
+            raise KeyError(tenant_id)
+
+    def set_tenant_limits(self, tenant_id: str, *,
+                          rate_per_s=_UNSET, burst=_UNSET,
+                          daily_answer_limit=_UNSET, daily_char_limit=_UNSET) -> None:
+        sets = []
+        params = []
+        if rate_per_s is not _UNSET:
+            if rate_per_s is not None and rate_per_s < 0:
+                raise ValueError("rate_per_s must be >= 0")
+            sets.append("rate_per_s = %s")
+            params.append(rate_per_s)
+        if burst is not _UNSET:
+            if burst is not None and burst < 1:
+                raise ValueError("burst must be >= 1")
+            sets.append("burst = %s")
+            params.append(burst)
+        if daily_answer_limit is not _UNSET:
+            if daily_answer_limit is not None and daily_answer_limit < 0:
+                raise ValueError("daily_answer_limit must be >= 0")
+            sets.append("daily_answer_limit = %s")
+            params.append(daily_answer_limit)
+        if daily_char_limit is not _UNSET:
+            if daily_char_limit is not None and daily_char_limit < 0:
+                raise ValueError("daily_char_limit must be >= 0")
+            sets.append("daily_char_limit = %s")
+            params.append(daily_char_limit)
+        if not sets:
+            return
+        params.append(tenant_id)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tenants SET " + ", ".join(sets) + " WHERE tenant_id = %s",
+                params)
             n = cur.rowcount
         self.conn.commit()
         if n == 0:

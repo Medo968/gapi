@@ -37,6 +37,12 @@ def main(argv=None, env=None) -> int:
     p_pause.add_argument("--id", required=True)
     p_resume = sub.add_parser("tenant-resume")
     p_resume.add_argument("--id", required=True)
+    p_lim = sub.add_parser("tenant-limits")
+    p_lim.add_argument("--id", required=True)
+    p_lim.add_argument("--rate", type=float, default=None)
+    p_lim.add_argument("--burst", type=int, default=None)
+    p_lim.add_argument("--daily-answers", type=int, default=None)
+    p_lim.add_argument("--daily-chars", type=int, default=None)
 
     args = parser.parse_args(argv)
 
@@ -83,6 +89,26 @@ def main(argv=None, env=None) -> int:
                 print(f"ERROR: unknown tenant: {args.id}", file=sys.stderr)
                 return 2
             print(f"{'paused' if args.cmd == 'tenant-pause' else 'resumed'}: {args.id}")
+            return 0
+        if args.cmd == "tenant-limits":
+            kwargs = {}
+            if args.rate is not None:
+                kwargs["rate_per_s"] = args.rate
+            if args.burst is not None:
+                kwargs["burst"] = args.burst
+            if args.daily_answers is not None:
+                kwargs["daily_answer_limit"] = args.daily_answers
+            if args.daily_chars is not None:
+                kwargs["daily_char_limit"] = args.daily_chars
+            try:
+                store.set_tenant_limits(args.id, **kwargs)
+            except KeyError:
+                print(f"ERROR: unknown tenant: {args.id}", file=sys.stderr)
+                return 2
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            print(f"limits set: {args.id}")
             return 0
     finally:
         store.close()

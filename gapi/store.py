@@ -25,7 +25,9 @@ import sqlite3
 from typing import Protocol, runtime_checkable
 
 from .schema import Grade, Submission
-from .tenants import Tenant, tenant_from_row
+from dataclasses import replace
+
+from .tenants import Tenant, tenant_from_row, _UNSET
 
 
 # -------------------------------------------------------------- schema ----
@@ -91,12 +93,31 @@ def _migration_2_sqlite(cur) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_tenant ON submissions(tenant_id)")
 
 
+def _migration_3_sqlite(cur) -> None:
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(tenants)").fetchall()}
+    for col, ddl in (
+        ("rate_per_s", "ALTER TABLE tenants ADD COLUMN rate_per_s REAL"),
+        ("burst", "ALTER TABLE tenants ADD COLUMN burst INTEGER"),
+        ("daily_answer_limit", "ALTER TABLE tenants ADD COLUMN daily_answer_limit INTEGER"),
+        ("daily_char_limit", "ALTER TABLE tenants ADD COLUMN daily_char_limit INTEGER"),
+    ):
+        if col not in cols:
+            cur.execute(ddl)
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS tenant_usage ("
+        "tenant_id TEXT NOT NULL, day TEXT NOT NULL, "
+        "answers INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (tenant_id, day))"
+    )
+
+
 # Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
 # H4/H5/H8/H9/H10 APPEND new numbered migrations; never edit an applied one.
 # A migration is either a tuple of SQL strings or a callable(cur).
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
+    (3, _migration_3_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -281,13 +302,39 @@ class InMemorySubmissionStore:
         t = self._tenants.get(tenant_id)
         if t is None:
             raise KeyError(tenant_id)
-        self._tenants[tenant_id] = Tenant(t.tenant_id, t.name, t.key_id, t.secret, bool(paused), t.created_at)
+        self._tenants[tenant_id] = replace(t, paused=bool(paused))
 
     def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
         t = self._tenants.get(tenant_id)
         if t is None:
             raise KeyError(tenant_id)
-        self._tenants[tenant_id] = Tenant(t.tenant_id, t.name, t.key_id, new_secret, t.paused, t.created_at)
+        self._tenants[tenant_id] = replace(t, secret=new_secret)
+
+    def set_tenant_limits(self, tenant_id: str, *,
+                          rate_per_s=_UNSET, burst=_UNSET,
+                          daily_answer_limit=_UNSET, daily_char_limit=_UNSET) -> None:
+        t = self._tenants.get(tenant_id)
+        if t is None:
+            raise KeyError(tenant_id)
+        changes = {}
+        if rate_per_s is not _UNSET:
+            if rate_per_s is not None and rate_per_s < 0:
+                raise ValueError("rate_per_s must be >= 0")
+            changes["rate_per_s"] = rate_per_s
+        if burst is not _UNSET:
+            if burst is not None and burst < 1:
+                raise ValueError("burst must be >= 1")
+            changes["burst"] = burst
+        if daily_answer_limit is not _UNSET:
+            if daily_answer_limit is not None and daily_answer_limit < 0:
+                raise ValueError("daily_answer_limit must be >= 0")
+            changes["daily_answer_limit"] = daily_answer_limit
+        if daily_char_limit is not _UNSET:
+            if daily_char_limit is not None and daily_char_limit < 0:
+                raise ValueError("daily_char_limit must be >= 0")
+            changes["daily_char_limit"] = daily_char_limit
+        if changes:
+            self._tenants[tenant_id] = replace(t, **changes)
 
 
 # ------------------------------------------------------------- sqlite ----
@@ -437,21 +484,21 @@ class SqliteStore:
 
     def get_tenant(self, tenant_id: str) -> Tenant | None:
         row = self.conn.execute(
-            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE tenant_id = ?",
+            "SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants WHERE tenant_id = ?",
             (tenant_id,),
         ).fetchone()
         return tenant_from_row(row) if row else None
 
     def get_tenant_by_key(self, key_id: str) -> Tenant | None:
         row = self.conn.execute(
-            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants WHERE key_id = ?",
+            "SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants WHERE key_id = ?",
             (key_id,),
         ).fetchone()
         return tenant_from_row(row) if row else None
 
     def list_tenants(self) -> list[Tenant]:
         rows = self.conn.execute(
-            "SELECT tenant_id, name, key_id, secret, paused, created_at FROM tenants ORDER BY tenant_id"
+            "SELECT tenant_id, name, key_id, secret, paused, created_at, rate_per_s, burst, daily_answer_limit, daily_char_limit FROM tenants ORDER BY tenant_id"
         ).fetchall()
         return [tenant_from_row(r) for r in rows]
 
@@ -463,6 +510,40 @@ class SqliteStore:
 
     def rotate_tenant_secret(self, tenant_id: str, new_secret: str) -> None:
         cur = self.conn.execute("UPDATE tenants SET secret = ? WHERE tenant_id = ?", (new_secret, tenant_id))
+        self.conn.commit()
+        if cur.rowcount == 0:
+            raise KeyError(tenant_id)
+
+    def set_tenant_limits(self, tenant_id: str, *,
+                          rate_per_s=_UNSET, burst=_UNSET,
+                          daily_answer_limit=_UNSET, daily_char_limit=_UNSET) -> None:
+        sets = []
+        params = []
+        if rate_per_s is not _UNSET:
+            if rate_per_s is not None and rate_per_s < 0:
+                raise ValueError("rate_per_s must be >= 0")
+            sets.append("rate_per_s = ?")
+            params.append(rate_per_s)
+        if burst is not _UNSET:
+            if burst is not None and burst < 1:
+                raise ValueError("burst must be >= 1")
+            sets.append("burst = ?")
+            params.append(burst)
+        if daily_answer_limit is not _UNSET:
+            if daily_answer_limit is not None and daily_answer_limit < 0:
+                raise ValueError("daily_answer_limit must be >= 0")
+            sets.append("daily_answer_limit = ?")
+            params.append(daily_answer_limit)
+        if daily_char_limit is not _UNSET:
+            if daily_char_limit is not None and daily_char_limit < 0:
+                raise ValueError("daily_char_limit must be >= 0")
+            sets.append("daily_char_limit = ?")
+            params.append(daily_char_limit)
+        if not sets:
+            return
+        params.append(tenant_id)
+        cur = self.conn.execute(
+            "UPDATE tenants SET " + ", ".join(sets) + " WHERE tenant_id = ?", params)
         self.conn.commit()
         if cur.rowcount == 0:
             raise KeyError(tenant_id)

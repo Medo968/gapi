@@ -37,6 +37,9 @@ def content_hash(student_id: str, question_id: str, answer: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+_UNSET = object()
+
+
 @dataclass(frozen=True, slots=True)
 class Tenant:
     tenant_id: str
@@ -45,6 +48,10 @@ class Tenant:
     secret: str
     paused: bool = False
     created_at: str | None = None
+    rate_per_s: float | None = None
+    burst: int | None = None
+    daily_answer_limit: int | None = None
+    daily_char_limit: int | None = None
 
 
 @runtime_checkable
@@ -58,8 +65,12 @@ class TenantStore(Protocol):
 
 
 def tenant_from_row(row) -> Tenant:
+    def _opt(idx):
+        return row[idx] if len(row) > idx else None
     return Tenant(
         tenant_id=row[0], name=row[1], key_id=row[2], secret=row[3],
         paused=bool(row[4]),
         created_at=str(row[5]) if row[5] is not None else None,
+        rate_per_s=_opt(6), burst=_opt(7),
+        daily_answer_limit=_opt(8), daily_char_limit=_opt(9),
     )
