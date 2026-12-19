@@ -471,8 +471,6 @@ class SqliteStore:
         )
         self.conn.commit()
 
-    def pending(self, question_id: str | None = None, *,
-                limit: int | None = None) -> list[Submission]:
     def enqueue_many_checked(self, items):
         results = []
         try:
@@ -516,6 +514,8 @@ class SqliteStore:
             raise
         return results
 
+    def pending(self, question_id: str | None = None, *,
+                limit: int | None = None) -> list[Submission]:
         sql = (
             "SELECT submission_id, student_id, question_id, answer "
             "FROM submissions WHERE status = 'pending'"
