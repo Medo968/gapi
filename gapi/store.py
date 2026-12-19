@@ -229,7 +229,17 @@ class InMemorySubmissionStore:
         self._status[submission.submission_id] = "pending"
         return True
 
-    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None, day=None, answer_chars=0, max_answers=None, max_chars=None) -> str:
+        if day is not None and (max_answers is not None or max_chars is not None):
+            if not self._submission_exists(submission.submission_id):
+                if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
+                    return "daily_limit"
+        result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
+        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+            self._record_usage(tenant_id, day, answer_chars)
+        return result
+
+    def _enqueue_checked_raw(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
         sid = submission.submission_id
         if sid in self._submissions:
             stored = self._hash.get(sid)
@@ -241,6 +251,26 @@ class InMemorySubmissionStore:
         self._tenant[sid] = tenant_id
         self._hash[sid] = content_hash
         return "accepted"
+
+
+    def _check_usage(self, tenant_id, day, answer_chars, max_answers, max_chars):
+        if not hasattr(self, "_usage"):
+            self._usage = {}
+        used_a, used_c = self._usage.get((tenant_id, day), (0, 0))
+        if max_answers is not None and used_a >= max_answers:
+            return True
+        if max_chars is not None and used_c + answer_chars > max_chars:
+            return True
+        return False
+
+    def _submission_exists(self, submission_id):
+        return submission_id in self._submissions
+
+    def _record_usage(self, tenant_id, day, chars):
+        if not hasattr(self, "_usage"):
+            self._usage = {}
+        used_a, used_c = self._usage.get((tenant_id, day), (0, 0))
+        self._usage[(tenant_id, day)] = (used_a + 1, used_c + chars)
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
@@ -366,7 +396,17 @@ class SqliteStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None, day=None, answer_chars=0, max_answers=None, max_chars=None) -> str:
+        if day is not None and (max_answers is not None or max_chars is not None):
+            if not self._submission_exists(submission.submission_id):
+                if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
+                    return "daily_limit"
+        result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
+        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+            self._record_usage(tenant_id, day, answer_chars)
+        return result
+
+    def _enqueue_checked_raw(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
         cur = self.conn.execute(
             "INSERT INTO submissions "
             "(submission_id, student_id, question_id, answer, tenant_id, content_hash) "
@@ -386,6 +426,34 @@ class SqliteStore:
         if stored is None or stored == content_hash:
             return "duplicate"
         return "conflict"
+
+
+    def _check_usage(self, tenant_id, day, answer_chars, max_answers, max_chars):
+        row = self.conn.execute(
+            "SELECT answers, chars FROM tenant_usage WHERE tenant_id = ? AND day = ?",
+            (tenant_id, day)
+        ).fetchone()
+        used_a, used_c = (row[0], row[1]) if row else (0, 0)
+        if max_answers is not None and used_a >= max_answers:
+            return True
+        if max_chars is not None and used_c + answer_chars > max_chars:
+            return True
+        return False
+
+    def _submission_exists(self, submission_id):
+        row = self.conn.execute(
+            "SELECT 1 FROM submissions WHERE submission_id = ?",
+            (submission_id,)
+        ).fetchone()
+        return row is not None
+
+    def _record_usage(self, tenant_id, day, chars):
+        self.conn.execute(
+            "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (?, ?, 1, ?) "
+            "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = answers + 1, chars = chars + excluded.chars",
+            (tenant_id, day, chars)
+        )
+        self.conn.commit()
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:

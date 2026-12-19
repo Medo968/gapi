@@ -9,7 +9,7 @@ class TokenBucket:
     up to a maximum of `burst` tokens.
     """
 
-    def __init__(self, rate_per_s: float, burst: int):
+    def __init__(self, rate_per_s: float, burst: int, clock=None):
         if rate_per_s < 0:
             raise ValueError("rate_per_s must be >= 0")
         if burst < 1:
@@ -18,7 +18,8 @@ class TokenBucket:
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.tokens = float(burst)
-        self.last_refill = time.monotonic()
+        self._clock = clock or time.monotonic
+        self.last_refill = self._clock()
         self._lock = Lock()
     
     def _refill(self, now: float = None):
@@ -27,7 +28,7 @@ class TokenBucket:
             return
         
         if now is None:
-            now = time.monotonic()
+            now = self._clock()
             
         elapsed = now - self.last_refill
         if elapsed > 0:

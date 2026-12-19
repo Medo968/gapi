@@ -27,6 +27,9 @@ from ..observability import Metrics, metrics_text
 from ..schema import Submission
 from ..store import SubmissionStore
 from ..tenant_auth import verify
+from datetime import datetime, timezone, timedelta
+
+from ..ratelimit import TokenBucket
 from ..tenants import Tenant, content_hash, namespaced
 from .. import wal as _wal
 
@@ -53,7 +56,7 @@ class SubmissionBatch(BaseModel):
         return v
 
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -67,6 +70,10 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     the WAL layer is skipped (tests / offline runs).
     """
     app = FastAPI(title="GAPI ingest", version="0.1.0")
+    if clock is None:
+        import time as _time_mod
+        clock = _time_mod.time
+    _buckets = {}
 
     if pause_file is not None:
         @app.middleware("http")
@@ -94,7 +101,7 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         body = await request.body()
         tenant = verify(
             store, request.headers, request.method,
-            request.url.path, request.url.query, body, skew_s=auth_skew_s,
+            request.url.path, request.url.query, body, now=int(clock()), skew_s=auth_skew_s,
         )
         if tenant is None:
             logger.warning("tenant auth failed for %s %s", request.method, request.url.path)
@@ -179,11 +186,27 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     effective_max_answer_chars = 8000 if max_answer_chars is None else max_answer_chars
 
     @app.post("/v1/submissions", status_code=202)
-    def submit(batch: SubmissionBatch, tenant: Tenant = Depends(_current_tenant)) -> dict:
+    def submit(batch: SubmissionBatch, tenant: Tenant = Depends(_current_tenant)):
+        if tenant.paused:
+            raise HTTPException(status_code=403, detail="tenant paused")
+        if tenant_auth and tenant.rate_per_s is not None:
+            burst = tenant.burst or 1
+            b = _buckets.get(tenant.tenant_id)
+            if b is None or b.rate_per_s != tenant.rate_per_s or b.burst != burst:
+                b = TokenBucket(tenant.rate_per_s, burst, clock=clock)
+                _buckets[tenant.tenant_id] = b
+            wait = b.check(1)
+            if wait > 0:
+                return JSONResponse(
+                    {"detail": "rate limit exceeded"},
+                    status_code=429,
+                    headers={"Retry-After": str(wait)},
+                )
         accepted: list[str] = []
         duplicates: list[str] = []
         conflicts: list[str] = []
         rejected: list[dict] = []
+        day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
         for sub in batch.submissions:
             if metrics is not None:
                 metrics.inc("submissions_received")
@@ -204,11 +227,18 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                 )
                 if wal_root is not None:
                     _wal.append_submission(wal_root, stored_sub, tenant_id=tenant.tenant_id, content_hash=ch)
-                status = store.enqueue_checked(stored_sub, tenant_id=tenant.tenant_id, content_hash=ch)
+                status = store.enqueue_checked(
+                    stored_sub, tenant_id=tenant.tenant_id, content_hash=ch,
+                    day=day, answer_chars=len(sub.answer),
+                    max_answers=tenant.daily_answer_limit,
+                    max_chars=tenant.daily_char_limit,
+                )
                 if status == "accepted":
                     accepted.append(client_id)
                 elif status == "duplicate":
                     duplicates.append(client_id)
+                elif status == "daily_limit":
+                    rejected.append({"submission_id": client_id, "reason": "daily_limit"})
                 else:
                     conflicts.append(client_id)
             else:
@@ -218,6 +248,16 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                     accepted.append(client_id)
                 else:
                     duplicates.append(client_id)
+        if rejected and not accepted:
+            if all(r["reason"] == "daily_limit" for r in rejected):
+                now_dt = datetime.fromtimestamp(clock(), timezone.utc)
+                tomorrow = (now_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                retry = max(1, int((tomorrow - now_dt).total_seconds()))
+                return JSONResponse(
+                    {"accepted": accepted, "duplicates": duplicates, "conflicts": conflicts, "rejected": rejected},
+                    status_code=429,
+                    headers={"Retry-After": str(retry)},
+                )
         return {"accepted": accepted, "duplicates": duplicates, "conflicts": conflicts, "rejected": rejected}
 
     @app.get("/v1/submissions/{submission_id}")

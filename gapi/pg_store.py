@@ -176,7 +176,17 @@ class PgStore:
         self.conn.commit()
         return inserted
 
-    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
+    def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None, day=None, answer_chars=0, max_answers=None, max_chars=None) -> str:
+        if day is not None and (max_answers is not None or max_chars is not None):
+            if not self._submission_exists(submission.submission_id):
+                if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
+                    return "daily_limit"
+        result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
+        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+            self._record_usage(tenant_id, day, answer_chars)
+        return result
+
+    def _enqueue_checked_raw(self, submission: Submission, *, tenant_id: str, content_hash: str | None) -> str:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
@@ -201,6 +211,38 @@ class PgStore:
         if stored is None or stored == content_hash:
             return "duplicate"
         return "conflict"
+
+
+    def _check_usage(self, tenant_id, day, answer_chars, max_answers, max_chars):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT answers, chars FROM tenant_usage WHERE tenant_id = %s AND day = %s",
+                (tenant_id, day)
+            )
+            row = cur.fetchone()
+        used_a, used_c = (row[0], row[1]) if row else (0, 0)
+        if max_answers is not None and used_a >= max_answers:
+            return True
+        if max_chars is not None and used_c + answer_chars > max_chars:
+            return True
+        return False
+
+    def _submission_exists(self, submission_id):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM submissions WHERE submission_id = %s",
+                (submission_id,)
+            )
+            return cur.fetchone() is not None
+
+    def _record_usage(self, tenant_id, day, chars):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, 1, %s) "
+                "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = tenant_usage.answers + 1, chars = tenant_usage.chars + excluded.chars",
+                (tenant_id, day, chars)
+            )
+        self.conn.commit()
 
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]:
