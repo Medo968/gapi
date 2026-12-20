@@ -108,7 +108,7 @@ def test_worker_main_exits_5_on_budget_exceeded(tmp_path, make_question, monkeyp
     class _Boom:
         def complete(self, prompt, **kw):
             raise BudgetExceeded("cap")
-    monkeypatch.setattr(worker_mod, "build_client", lambda _s: _Boom())
+    monkeypatch.setattr(worker_mod, "build_client", lambda _s, gate=None: _Boom())
 
     rc = worker_mod.main(
         ["--questions", str(qfile), "--once"],
