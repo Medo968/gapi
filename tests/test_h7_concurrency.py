@@ -328,6 +328,11 @@ class _SpyStore(InMemorySubmissionStore):
         self.save_idents.append(threading.get_ident())
         return super().save_grade(grade)
 
+    def save_grades(self, grades):
+        for g in grades:
+            self.save_idents.append(threading.get_ident())
+        return super().save_grades(grades)
+
 
 class _SpyCache(InMemoryCache):
     def __init__(self):

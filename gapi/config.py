@@ -67,6 +67,9 @@ class Settings:
     llm_concurrency: int = 4
     llm_max_rps: float = 0.0
     llm_max_tpm: float = 0.0
+    worker_fetch: int = 20000
+    flush_every: int = 500
+    max_attempts: int = 3
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -116,7 +119,7 @@ class Settings:
                 f"batch_size must be between 20 and 50, got {batch_size}"
             )
 
-        interval_s = _float_env(env, "GAPI_INTERVAL_S", 3600.0)
+        interval_s = _float_env(env, "GAPI_INTERVAL_S", 30.0)
         if interval_s <= 0:
             raise ConfigError(
                 f"interval_s must be > 0, got {interval_s}"
@@ -193,6 +196,16 @@ class Settings:
         if llm_max_tpm < 0:
             raise ConfigError(f"llm_max_tpm must be >= 0, got {llm_max_tpm}")
 
+        worker_fetch = _int_env(env, "GAPI_WORKER_FETCH", 20000)
+        if worker_fetch < 1:
+            raise ConfigError(f"worker_fetch must be >= 1, got {worker_fetch}")
+        flush_every = _int_env(env, "GAPI_FLUSH_EVERY", 500)
+        if flush_every < 1:
+            raise ConfigError(f"flush_every must be >= 1, got {flush_every}")
+        max_attempts = _int_env(env, "GAPI_MAX_ATTEMPTS", 3)
+        if max_attempts < 1:
+            raise ConfigError(f"max_attempts must be >= 1, got {max_attempts}")
+
         if tenant_auth and require_auth:
             raise ConfigError(
                 "GAPI_TENANT_AUTH=true and GAPI_REQUIRE_AUTH=true are mutually exclusive"
@@ -226,6 +239,9 @@ class Settings:
             llm_concurrency=llm_concurrency,
             llm_max_rps=llm_max_rps,
             llm_max_tpm=llm_max_tpm,
+            worker_fetch=worker_fetch,
+            flush_every=flush_every,
+            max_attempts=max_attempts,
         )
 
 

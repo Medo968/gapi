@@ -43,13 +43,13 @@ class _FailOnceSaveStore(InMemorySubmissionStore):
         self._failed_once = False
     def ping(self): return True
     def reconnect(self): self.reconnect_calls += 1
-    def save_grade(self, grade):
+    def save_grades(self, grades):
         self.save_calls += 1
         if not self._failed_once:
             self._failed_once = True
             import psycopg
             raise psycopg.OperationalError("simulated connection drop")
-        super().save_grade(grade)
+        super().save_grades(grades)
 
 
 class _FailingSaveStore(InMemorySubmissionStore):
@@ -58,7 +58,7 @@ class _FailingSaveStore(InMemorySubmissionStore):
         self.reconnect_calls = 0
     def ping(self): return True
     def reconnect(self): self.reconnect_calls += 1
-    def save_grade(self, grade):
+    def save_grades(self, grades):
         raise RuntimeError("simulated non-operational error")
 
 

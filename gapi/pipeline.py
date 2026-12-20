@@ -97,6 +97,7 @@ class Pipeline:
         self._overrides: dict[str, tuple[str, ...]] = {}
         self._override_log: list[dict] = []
         self._unique_keys = 0
+        self._cache_buf: list = []
 
     # -- helpers -------------------------------------------------------------
     def _key(self, hash_form: str) -> str:
@@ -140,7 +141,19 @@ class Pipeline:
 
     def _store(self, key: str, hash_form: str, grade: Grade) -> None:
         if grade.status == "auto":
-            self.cache.put(key, hash_form, grade)
+            self._cache_buf.append((key, hash_form, grade))
+
+    def flush_cache(self) -> None:
+        """H8: write buffered cache rows in one batch (put_many when available)."""
+        if not self._cache_buf:
+            return
+        items, self._cache_buf = self._cache_buf, []
+        put_many = getattr(self.cache, "put_many", None)
+        if put_many is not None:
+            put_many(items)
+        else:
+            for key, hash_form, grade in items:
+                self.cache.put(key, hash_form, grade)
 
     # -- batching ------------------------------------------------------------
     def _prepare_payload(self, items: list[tuple[str, str, str]]) -> str:
@@ -329,6 +342,12 @@ class Pipeline:
 
     # -- public --------------------------------------------------------------
     def grade(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
+        try:
+            return self._grade_inner(submissions, on_grade)
+        finally:
+            self.flush_cache()
+
+    def _grade_inner(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
         if not submissions:
             return []
 

@@ -60,6 +60,62 @@ class RunStats:
     graded: int = 0
 
 
+class WorkerLockLost(RuntimeError):
+    """The single-worker advisory lock was lost (another worker took over)."""
+
+
+class GradeBuffer:
+    """H8: batch grade writes. Flushes every flush_every grades, at each page
+    end, and in a finally on any exception. Cache is flushed first, then grades.
+    The buffer is cleared only after a successful save so a failed flush can be
+    retried without losing grades.
+    """
+
+    def __init__(self, store, flush_every: int):
+        self.store = store
+        self.flush_every = max(1, int(flush_every))
+        self._buf: list = []
+        self.cache_flush = None      # set per page to Pipeline.flush_cache
+        self.total = 0
+
+    def add(self, grade) -> None:
+        self._buf.append(grade)
+        self.total += 1
+        if len(self._buf) >= self.flush_every:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.cache_flush is not None:
+            self.cache_flush()
+        if not self._buf:
+            return
+        grades = self._buf
+        self.store.save_grades(grades)
+        self._buf = []
+
+
+def _reacquire_lock(store) -> None:
+    acquire = getattr(store, "try_acquire_worker_lock", None)
+    if acquire is not None and not acquire():
+        raise WorkerLockLost("worker lock lost after reconnect")
+
+
+def _flush_buffer(buffer, store) -> None:
+    """Flush grades; on a psycopg OperationalError reconnect + re-acquire the
+    worker lock and retry the flush once (P2-23). Other errors propagate."""
+    try:
+        buffer.flush()
+    except Exception as exc:
+        if _is_operational_error(exc) and hasattr(store, "reconnect"):
+            logger.warning(
+                "worker: OperationalError on flush (%s); reconnecting + retrying once", exc,
+            )
+            store.reconnect()
+            _reacquire_lock(store)
+            buffer.flush()
+        else:
+            raise
+
 def run_once(
     store: SubmissionStore,
     questions: dict[str, Question],
@@ -71,74 +127,101 @@ def run_once(
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
     concurrency: int = 1,
+    worker_fetch: int = 20000,
+    flush_every: int = 500,
+    max_attempts: int = 3,
+    pause_file: str | None = None,
 ) -> RunStats:
-    """Grade one round of pending submissions.
+    """H8: grade pending submissions in keyset pages with batched writes.
 
-    Returns RunStats. Raises LLMFatalError if the provider reports a
-    configuration error (bad key, no credit, unknown model) - rows touched by
-    that batch stay pending so they can be picked up after the key is fixed.
+    Walks pending_page forward per known question (sorted order), a fresh
+    Pipeline per page, so a pass visits each row at most once. Transient
+    llm_error rows stay pending and bump_attempts; at max_attempts they are
+    saved as review with attempts_exhausted. Deterministic reviews are saved
+    immediately. Raises LLMFatalError / BudgetExceeded / WorkerLockLost.
     """
-    # P2-23: if store ping fails, reconnect before we start.
     if hasattr(store, "ping") and not store.ping():
         if hasattr(store, "reconnect"):
             logger.warning("worker: store ping failed; reconnecting")
             store.reconnect()
+            _reacquire_lock(store)
         else:
             logger.warning("worker: store ping failed; no reconnect support")
 
-    grouped = store.pending_grouped()
-    if not grouped:
-        return RunStats()
-
     active_cache = cache if cache is not None else open_cache(store)
+    paused = list(store.paused_tenants()) if hasattr(store, "paused_tenants") else []
+    buffer = GradeBuffer(store, flush_every)
+    pause_logged = False
 
     n_questions = 0
     n_pending = 0
-    n_graded = 0
 
-    for qid, subs in grouped.items():
-        question = questions.get(qid)
-        if question is None:
-            logger.warning(
-                "worker: %d pending submission(s) for unknown question_id %r; skipping",
-                len(subs), qid,
+    for qid in sorted(questions):
+        question = questions[qid]
+        client = None
+        after_id = 0
+        while True:
+            if pause_file and os.path.exists(pause_file):
+                if not pause_logged:
+                    logger.warning("worker: pause file present; no new batches dispatched")
+                    pause_logged = True
+                break
+            page = store.pending_page(qid, limit=worker_fetch, after_id=after_id,
+                                      exclude_tenants=paused)
+            if not page:
+                break
+            if client is None:
+                client = client_factory(question)
+                n_questions += 1
+            after_id = page[-1][0]
+            subs = [sub for _, sub in page]
+            n_pending += len(subs)
+
+            pipe = Pipeline(
+                question, client,
+                model=model, provider=provider,
+                cache=active_cache,
+                config=PipelineConfig(batch_size=batch_size,
+                                      max_answer_chars=max_answer_chars,
+                                      concurrency=concurrency),
             )
-            continue
+            buffer.cache_flush = pipe.flush_cache
+            transient: list = []
 
-        n_questions += 1
-        n_pending += len(subs)
+            def on_grade(grade):
+                if "llm_error" in grade.flags and "rejected_by_provider" not in grade.flags:
+                    transient.append(grade)
+                else:
+                    buffer.add(grade)
 
-        client = client_factory(question)
-        pipe = Pipeline(
-            question, client,
-            model=model, provider=provider,
-            cache=active_cache,
-            config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars, concurrency=concurrency),
-        )
-        try:
-            pipe.grade(subs, on_grade=store.save_grade)
-        except Exception as exc:
-            if _is_operational_error(exc) and hasattr(store, "reconnect"):
-                logger.warning(
-                    "worker: OperationalError mid-batch (%s); reconnecting + retrying once",
-                    exc,
-                )
-                store.reconnect()
-                if cache is None:
-                    active_cache = open_cache(store)
-                pipe = Pipeline(
-                    question, client,
-                    model=model, provider=provider,
-                    cache=active_cache,
-                    config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars, concurrency=concurrency),
-                )
-                pipe.grade(subs, on_grade=store.save_grade)
-            else:
-                raise
-        n_graded += len(subs)
+            try:
+                pipe.grade(subs, on_grade=on_grade)
+            finally:
+                _flush_buffer(buffer, store)
 
-    return RunStats(questions=n_questions, pending=n_pending, graded=n_graded)
+            if transient:
+                ids = [g.submission_id for g in transient]
+                counts = store.bump_attempts(ids)
+                for g in transient:
+                    n = counts.get(g.submission_id)
+                    if n is None:
+                        n = store.get_attempts(g.submission_id)
+                    if n >= max_attempts:
+                        buffer.add(g.model_copy(update={
+                            "flags": list(g.flags) + ["attempts_exhausted"],
+                        }))
+                _flush_buffer(buffer, store)
 
+    # Log unknown-question rows once per pass; leave them pending.
+    grouped = store.pending_grouped(limit=worker_fetch)
+    for qid in sorted(grouped):
+        if qid not in questions:
+            logger.warning(
+                "worker: %d pending submission(s) for unknown question_id %r; left pending",
+                len(grouped[qid]), qid,
+            )
+
+    return RunStats(questions=n_questions, pending=n_pending, graded=buffer.total)
 
 def loop(
     store: SubmissionStore,
@@ -151,30 +234,28 @@ def loop(
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
     concurrency: int = 1,
-    interval_s: float = 3600.0,
+    worker_fetch: int = 20000,
+    flush_every: int = 500,
+    max_attempts: int = 3,
+    interval_s: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
     iterations: int | None = None,
     pause_file: str | None = None,
 ) -> None:
-    """Run run_once every interval_s seconds.
-
-    iterations=None runs forever (production). iterations=N runs N rounds then
-    returns (used by tests). Any exception from run_once (including
-    LLMFatalError) propagates and ends the loop - do not silently retry a
-    fatal provider error.
+    """H8: after a pass that did work, run another immediately; only when a
+    pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
+    Exceptions (LLMFatalError / BudgetExceeded / WorkerLockLost) propagate.
     """
     done = 0
     active_cache = cache if cache is not None else open_cache(store)
     while True:
-        if pause_file and os.path.exists(pause_file):
-            logger.warning("global pause file present; skipping iteration")
-            sleep(interval_s)
-            continue
         stats = run_once(
             store, questions, client_factory,
             model=model, provider=provider, batch_size=batch_size,
             cache=active_cache, max_answer_chars=max_answer_chars,
-            concurrency=concurrency,
+            concurrency=concurrency, worker_fetch=worker_fetch,
+            flush_every=flush_every, max_attempts=max_attempts,
+            pause_file=pause_file,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -183,8 +264,8 @@ def loop(
         done += 1
         if iterations is not None and done >= iterations:
             return
-        sleep(interval_s)
-
+        if stats.graded == 0:
+            sleep(interval_s)
 
 # ----------------------------------------------------- entry point (P2-14) --
 
@@ -248,14 +329,23 @@ def main(argv=None, env=None) -> int:
     )
     store = open_store(settings.store_path)
     try:
+        acquire = getattr(store, "try_acquire_worker_lock", None)
+        if acquire is not None and not acquire():
+            print("LOCK: another worker is running", file=sys.stderr)
+            return 6
         loop(
             store, questions, lambda _question: client,
             model=settings.model, provider=settings.provider,
             batch_size=settings.batch_size, interval_s=settings.interval_s,
             max_answer_chars=settings.max_answer_chars,
             concurrency=settings.llm_concurrency,
+            worker_fetch=settings.worker_fetch, flush_every=settings.flush_every,
+            max_attempts=settings.max_attempts, pause_file=settings.pause_file,
             iterations=1 if args.once else None,
         )
+    except WorkerLockLost as exc:
+        print(f"LOCK: {exc}", file=sys.stderr)
+        return 6
     except BudgetExceeded as exc:
         print(f"BUDGET: {exc}", file=sys.stderr)
         return 5

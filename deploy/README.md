@@ -5,7 +5,7 @@ Assumes Linux + systemd + Postgres 14+. No Docker.
 ## Layout
 
 - **Server 1** - API + wal_uploader
-- **Server 2** - worker (hourly timer) + analytics (on-demand)
+- **Server 2** - worker (long-running service) + analytics (on-demand)
 - Both share the same Postgres (`GAPI_STORE_PATH`)
 
 ## Postgres connections (H6b)
@@ -24,7 +24,7 @@ cover every API process plus the worker (e.g. 2 API processes -> about
     sudo chown -R gapi:gapi /opt/gapi /var/lib/gapi
     sudo -u gapi python3.11 -m venv /opt/gapi/.venv
     sudo -u gapi /opt/gapi/.venv/bin/pip install /opt/gapi
-    sudo cp deploy/*.service deploy/*.timer /etc/systemd/system/
+    sudo cp deploy/*.service /etc/systemd/system/
     sudo cp deploy/api.env.example /etc/gapi/api.env       # server 1
     sudo cp deploy/worker.env.example /etc/gapi/worker.env # server 2
     sudo chmod 0600 /etc/gapi/api.env /etc/gapi/worker.env
@@ -37,7 +37,7 @@ cover every API process plus the worker (e.g. 2 API processes -> about
     sudo systemctl enable --now gapi-wal-uploader.timer
 
     # server 2
-    sudo systemctl enable --now gapi-worker.timer
+    sudo systemctl enable --now gapi-worker.service
 
 ## Health / metrics
 
@@ -47,8 +47,12 @@ cover every API process plus the worker (e.g. 2 API processes -> about
 
 ## Overlap protection
 
-gapi-worker.service runs under `flock -n /run/lock/gapi-worker.lock` - if the
-previous hour is still running when the timer fires, the new pass is skipped.
+The worker is a single long-running loop (`Type=simple`), not an hourly oneshot.
+A Postgres session-level advisory lock (`pg_try_advisory_lock`, fixed 64-bit key)
+guards against a second worker: `main` exits 6 if the lock is held, and re-acquires
+after any reconnect (exit 6 if lost). SQLite/in-memory locks are a no-op. The old
+hourly oneshot used `flock` + `TimeoutStartSec=3600` and would have been killed by
+systemd after 60 minutes mid-run; the loop service has no such timeout.
 
 ## Failure handling
 
@@ -56,6 +60,10 @@ previous hour is still running when the timer fires, the new pass is skipped.
 - reconnect fails or retry also raises -> worker exits 4 (STORAGE FATAL)
 - LLM 401/402/404 -> worker exits 3 (FATAL)
 - Provider 5xx / transport -> per-batch retry; exhausted -> review/llm_error
+
+Worker exit codes: 0 clean, 2 config/question error, 3 fatal LLM, 4 storage,
+5 budget cap, 6 worker lock (another worker running, or lock lost). systemd
+`RestartPreventExitStatus=2 3 5 6` stops restart loops on those; 4 and crashes restart.
 
 ## Before going live
 

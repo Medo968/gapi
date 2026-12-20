@@ -190,7 +190,7 @@ def test_loop_runs_once_per_iteration_and_sleeps_between(make_question):
     loop(
         store, {q.question_id: q}, _full_factory(holder),
         model="mock", provider="mock", interval_s=3600,
-        sleep=fake_sleep, iterations=2,
+        sleep=fake_sleep, iterations=3,
     )
 
     assert sleeps == [3600]

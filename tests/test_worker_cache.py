@@ -132,7 +132,7 @@ def test_loop_reuses_cache_across_iterations(make_question, sqlite_store):
     loop(
         store, {q.question_id: q}, lambda _question: counting,
         model="mock", provider="mock", interval_s=100,
-        sleep=fake_sleep, iterations=2,
+        sleep=fake_sleep, iterations=3,
     )
 
     assert counting.calls == 1, (

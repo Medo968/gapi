@@ -29,7 +29,7 @@ def test_settings_defaults():
     assert s.model == "mock"
     assert s.openrouter_key is None
     assert s.batch_size == 20
-    assert s.interval_s == 3600.0
+    assert s.interval_s == 30.0
     assert s.host == "127.0.0.1"
     assert s.port == 8000
     assert s.api_token is None
