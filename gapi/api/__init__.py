@@ -22,6 +22,7 @@ import logging
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from ..auth import check_bearer
 from ..observability import Metrics, metrics_text
@@ -95,7 +96,9 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     if pause_file is not None:
         @app.middleware("http")
         async def _check_pause_file(request, call_next):
-            if request.method in ("POST", "PUT", "PATCH"):
+            if request.method in ("PUT", "PATCH", "DELETE") or (
+                request.method == "POST" and request.url.path == "/v1/submissions"
+            ):
                 import os
                 if os.path.exists(pause_file):
                     return JSONResponse(
@@ -116,8 +119,8 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         if not tenant_auth:
             return _DEFAULT_TENANT
         body = await request.body()
-        tenant = verify(
-            store, request.headers, request.method,
+        tenant = await run_in_threadpool(
+            verify, store, request.headers, request.method,
             request.url.path, request.url.query, body, now=int(clock()), skew_s=auth_skew_s,
         )
         if tenant is None:
