@@ -31,6 +31,62 @@ def _current_bucket() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d%H")
 
 
+def current_bucket() -> str:
+    """Public alias for the current UTC hour bucket YYYYMMDDHH."""
+    return _current_bucket()
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        logger.warning("Failed to open WAL directory for fsync (%s): %s", dir_path, exc)
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        logger.warning("Failed to fsync WAL directory (%s): %s", dir_path, exc)
+    finally:
+        os.close(fd)
+
+
+def _format_wal_line(item: dict) -> str:
+    return json.dumps({
+        "submission_id": item["submission_id"],
+        "student_id": item["student_id"],
+        "question_id": item["question_id"],
+        "answer": item["answer"],
+        "tenant_id": item.get("tenant_id", "default"),
+        "content_hash": item.get("content_hash"),
+    }, ensure_ascii=False) + "\n"
+
+
+def append_submissions(root, items, *, hour_bucket: str | None = None) -> Path:
+    """Append multiple submission dicts to the WAL file for the given hour bucket."""
+    wal_root = Path(root)
+    bucket = hour_bucket or _current_bucket()
+    wal_path = wal_root / f"wal-{bucket}.jsonl"
+    items_list = list(items)
+    if not items_list:
+        return wal_path
+
+    wal_root.mkdir(parents=True, exist_ok=True)
+    existed_before = wal_path.exists()
+    payload = "".join(_format_wal_line(item) for item in items_list)
+
+    with wal_path.open("a", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    if not existed_before:
+        _fsync_dir(wal_root)
+
+    return wal_path
+
+
 def append_submission(root, submission, *, hour_bucket: str | None = None,
                       tenant_id: str = "default", content_hash: str | None = None) -> Path:
     """Append one submission to the WAL file for the given hour bucket.
@@ -38,23 +94,15 @@ def append_submission(root, submission, *, hour_bucket: str | None = None,
     Creates the directory if needed. fsync after every write so a crash does
     not lose accepted bytes. Returns the path written to.
     """
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    bucket = hour_bucket or _current_bucket()
-    path = root / f"wal-{bucket}.jsonl"
-    line = json.dumps({
+    item = {
         "submission_id": submission.submission_id,
         "student_id": submission.student_id,
         "question_id": submission.question_id,
         "answer": submission.answer,
         "tenant_id": tenant_id,
         "content_hash": content_hash,
-    }, ensure_ascii=False) + "\n"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
-    return path
+    }
+    return append_submissions(root, [item], hour_bucket=hour_bucket)
 
 
 def read_wal_file(path) -> list[Submission]:
@@ -105,6 +153,7 @@ def replay_into_store(root, store) -> int:
                 n += 1
     return n
 
+
 def upload_loop(root, backend, *, interval_s, now_bucket_fn, sleep=time.sleep, iterations=None):
     """Repeating uploader: every interval_s, calls upload_closed_files.
 
@@ -135,40 +184,3 @@ def replay_on_startup(wal_root, store) -> int:
     if wal_root is None:
         return 0
     return replay_into_store(wal_root, store)
-
-
-def append_submissions_batch(root: str, submissions: list[dict], hour_bucket: str = None) -> str:
-    """Append multiple submissions to WAL in a single batch operation.
-    
-    This is more efficient than calling append_submission multiple times
-    because it reduces the number of file operations and fsync calls.
-    """
-    if not submissions:
-        return None
-        
-    bucket = hour_bucket or get_current_hour_bucket()
-    wal_path = pathlib.Path(root) / f"wal_{bucket}.jsonl"
-    
-    lines = []
-    for sub in submissions:
-        lines.append(json.dumps({
-            "type": "submission",
-            "data": sub,
-            "timestamp": datetime.datetime.utcnow().isoformat()
-        }))
-    
-    # Single write operation for all submissions
-    with wal_path.open("a", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    
-    return str(wal_path)
-
-def current_bucket() -> str:
-    """Public alias for the current UTC hour bucket YYYYMMDDHH."""
-    return _current_bucket()
-
-def append_submissions(root, items, hour_bucket=None):
-    """Batch WAL write: one open, one write of all lines, one fsync."""
-    return append_submissions_batch(root, items, hour_bucket=hour_bucket)
