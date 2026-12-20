@@ -7,6 +7,11 @@ def _sub(sid: str, ans: str = "abc", qid: str = "Q1") -> Submission:
     return Submission(submission_id=sid, student_id=f"stu_{sid}", question_id=qid, answer=ans)
 
 
+def _is_pg(store) -> bool:
+    from gapi.pg_store import PgStore
+    return isinstance(store, PgStore)
+
+
 def _exercise_usage_lifecycle(store):
     day = "2026-12-20"
     tid = "tenant_r3"
@@ -54,6 +59,14 @@ def _exercise_usage_lifecycle(store):
         used_a, used_c = store._usage[(tid, day)]
         assert used_a == 6
         assert used_c == expected_chars + 2
+    elif _is_pg(store):
+        with store.conn.cursor() as cur:
+            cur.execute(
+                "SELECT answers, chars FROM tenant_usage WHERE tenant_id = %s AND day = %s",
+                (tid, day),
+            )
+            row = cur.fetchone()
+        assert row == (6, expected_chars + 2)
     elif hasattr(store, "conn"):
         row = store.conn.execute(
             "SELECT answers, chars FROM tenant_usage WHERE tenant_id = ? AND day = ?",
@@ -81,5 +94,15 @@ def test_r3_usage_sqlite(tmp_path):
 @pytest.mark.postgres
 def test_r3_usage_postgres_placeholder():
     import os
-    if not os.environ.get("GAPI_TEST_PG_URL"):
+    url = os.environ.get("GAPI_TEST_PG_URL")
+    if not url:
         pytest.skip("GAPI_TEST_PG_URL not set")
+    from gapi.store import open_store
+    st = open_store(url)
+    try:
+        with st.conn.cursor() as cur:
+            cur.execute("TRUNCATE submissions, tenant_usage")
+        st.conn.commit()
+        _exercise_usage_lifecycle(st)
+    finally:
+        st.close()
