@@ -34,12 +34,12 @@ def _batch_payload(count: int, qid: str = "Q1", prefix: str = "sub") -> dict:
     }
 
 
-def _signed_post(client: TestClient, tenant_id: str, secret: str, ts: str, payload: dict):
+def _signed_post(client: TestClient, key_id: str, secret: str, ts: str, payload: dict):
     body = json.dumps(payload).encode("utf-8")
     sig = sign(secret, ts, "POST", "/v1/submissions", "", body)
     headers = {
         "Content-Type": "application/json",
-        "X-Gapi-Key": tenant_id,
+        "X-Gapi-Key": key_id,
         "X-Gapi-Timestamp": ts,
         "X-Gapi-Signature": sig,
     }
@@ -85,15 +85,15 @@ def test_r2_api_per_answer_charging_413_and_429(tmp_path):
     ts = str(int(clock()))
 
     # 101 answers against burst=100 -> 413 and consumes 0 tokens
-    r_413 = _signed_post(client, "t_demo", secret, ts, _batch_payload(101, prefix="a101"))
+    r_413 = _signed_post(client, "key_demo_1", secret, ts, _batch_payload(101, prefix="a101"))
     assert r_413.status_code == 413
     assert r_413.json() == {"detail": "batch exceeds tenant burst"}
 
     # 50 answers against burst=100 -> 202 and consumes 50 tokens (50 left)
-    r_50 = _signed_post(client, "t_demo", secret, ts, _batch_payload(50, prefix="a50"))
+    r_50 = _signed_post(client, "key_demo_1", secret, ts, _batch_payload(50, prefix="a50"))
     assert r_50.status_code == 202
 
     # Next 51 answers immediately -> 429 because only 50 tokens remain
-    r_429 = _signed_post(client, "t_demo", secret, ts, _batch_payload(51, prefix="a51"))
+    r_429 = _signed_post(client, "key_demo_1", secret, ts, _batch_payload(51, prefix="a51"))
     assert r_429.status_code == 429
     assert int(r_429.headers.get("Retry-After", "0")) >= 1
