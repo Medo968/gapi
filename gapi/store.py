@@ -111,13 +111,17 @@ def _migration_3_sqlite(cur) -> None:
     )
 
 
-# Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
+def _migration_4_sqlite(cur) -> None:
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(submissions)").fetchall()}
+    if "attempts" not in cols:
+        cur.execute("ALTER TABLE submissions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")# Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
 # H4/H5/H8/H9/H10 APPEND new numbered migrations; never edit an applied one.
 # A migration is either a tuple of SQL strings or a callable(cur).
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
     (3, _migration_3_sqlite),
+    (4, _migration_4_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -221,12 +225,17 @@ class InMemorySubmissionStore:
         self._tenant: dict[str, str] = {}
         self._hash: dict[str, str | None] = {}
         self._tenants: dict[str, Tenant] = {}
+        self._rowid: dict[str, int] = {}
+        self._next_id = 1
+        self._attempts: dict[str, int] = {}
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
             return False
         self._submissions[submission.submission_id] = submission
         self._status[submission.submission_id] = "pending"
+        self._rowid[submission.submission_id] = self._next_id
+        self._next_id += 1
         return True
 
     def enqueue_checked(self, submission: Submission, *, tenant_id: str, content_hash: str | None, day=None, answer_chars=0, max_answers=None, max_chars=None) -> str:
@@ -250,6 +259,8 @@ class InMemorySubmissionStore:
         self._status[sid] = "pending"
         self._tenant[sid] = tenant_id
         self._hash[sid] = content_hash
+        self._rowid[sid] = self._next_id
+        self._next_id += 1
         return "accepted"
 
 
@@ -403,7 +414,44 @@ class InMemorySubmissionStore:
             self._tenants[tenant_id] = replace(t, **changes)
 
 
-# ------------------------------------------------------------- sqlite ----
+    # ---- H8 ----
+    def pending_page(self, question_id, *, limit, after_id=0, exclude_tenants=()):
+        excl = set(exclude_tenants)
+        items = []
+        for sid, sub in self._submissions.items():
+            if self._status.get(sid) != "pending":
+                continue
+            if sub.question_id != question_id:
+                continue
+            rid = self._rowid.get(sid, 0)
+            if rid <= after_id:
+                continue
+            if self._tenant.get(sid, "default") in excl:
+                continue
+            items.append((rid, sub))
+        items.sort(key=lambda t: t[0])
+        return items[: int(limit)]
+
+    def save_grades(self, grades):
+        for g in grades:
+            self._grades[g.submission_id] = g
+            self._status[g.submission_id] = g.status
+
+    def bump_attempts(self, submission_ids):
+        out = {}
+        for sid in submission_ids:
+            self._attempts[sid] = self._attempts.get(sid, 0) + 1
+            out[sid] = self._attempts[sid]
+        return out
+
+    def get_attempts(self, submission_id):
+        return self._attempts.get(submission_id, 0)
+
+    def paused_tenants(self):
+        return [t.tenant_id for t in self._tenants.values() if t.paused]
+
+    def try_acquire_worker_lock(self):
+        return True# ------------------------------------------------------------- sqlite ----
 
 class SqliteStore:
     """sqlite3-backed store. stdlib only; no extra dependencies."""
@@ -710,7 +758,77 @@ class SqliteStore:
             raise KeyError(tenant_id)
 
 
-# -------------------------------------------------- factory (P2-17) ------
+    # ---- H8 ----
+    def pending_page(self, question_id, *, limit, after_id=0, exclude_tenants=()):
+        sql = ("SELECT id, submission_id, student_id, question_id, answer "
+               "FROM submissions WHERE status = 'pending' AND question_id = ? AND id > ?")
+        params = [question_id, int(after_id)]
+        if exclude_tenants:
+            sql += " AND tenant_id NOT IN (" + ",".join("?" for _ in exclude_tenants) + ")"
+            params.extend(exclude_tenants)
+        sql += " ORDER BY id ASC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [(r[0], Submission(submission_id=r[1], student_id=r[2],
+                                  question_id=r[3], answer=r[4])) for r in rows]
+
+    def save_grades(self, grades):
+        grades = list(grades)
+        if not grades:
+            return
+        try:
+            for g in grades:
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO grades
+                       (submission_id, item_ids, score, max_score, reason, tier,
+                        status, flags, model, provider, prompt_version, rubric_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (g.submission_id, json.dumps(g.item_ids, ensure_ascii=False),
+                     g.score, g.max_score, g.reason, g.tier, g.status,
+                     json.dumps(g.flags, ensure_ascii=False), g.model, g.provider,
+                     g.prompt_version, g.rubric_version),
+                )
+                self.conn.execute(
+                    "UPDATE submissions SET status = ? WHERE submission_id = ?",
+                    (g.status, g.submission_id),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def bump_attempts(self, submission_ids):
+        ids = list(submission_ids)
+        if not ids:
+            return {}
+        out = {}
+        try:
+            for sid in ids:
+                row = self.conn.execute(
+                    "UPDATE submissions SET attempts = attempts + 1 "
+                    "WHERE submission_id = ? RETURNING attempts", (sid,),
+                ).fetchone()
+                if row is not None:
+                    out[sid] = row[0]
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return out
+
+    def get_attempts(self, submission_id):
+        row = self.conn.execute(
+            "SELECT attempts FROM submissions WHERE submission_id = ?",
+            (submission_id,),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def paused_tenants(self):
+        rows = self.conn.execute("SELECT tenant_id FROM tenants WHERE paused = 1").fetchall()
+        return [r[0] for r in rows]
+
+    def try_acquire_worker_lock(self):
+        return True# -------------------------------------------------- factory (P2-17) ------
 
 def open_store(url_or_path: str, *, per_thread: bool = False, connect_fn=None):
     """Open a SubmissionStore from a path or URL.

@@ -20,6 +20,9 @@ from psycopg.types.json import Jsonb
 from .schema import Grade, Submission
 from .tenants import Tenant, tenant_from_row, _UNSET
 
+# H8: fixed 64-bit key for the session-level single-worker advisory lock.
+WORKER_LOCK_KEY = 0x47415049574F524B
+
 
 PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -90,10 +93,12 @@ def _migration_3_pg(cur) -> None:
     )
 
 
-PG_MIGRATIONS = (
+def _migration_4_pg(cur) -> None:
+    cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
     (3, _migration_3_pg),
+    (4, _migration_4_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -567,7 +572,93 @@ class PgStore:
             raise KeyError(tenant_id)
 
 
-class PgCacheStore:
+    # ---- H8 ----
+    def pending_page(self, question_id, *, limit, after_id=0, exclude_tenants=()):
+        sql = ("SELECT id, submission_id, student_id, question_id, answer "
+               "FROM submissions WHERE status = 'pending' AND question_id = %s AND id > %s")
+        params = [question_id, int(after_id)]
+        if exclude_tenants:
+            sql += " AND tenant_id NOT IN (" + ",".join("%s" for _ in exclude_tenants) + ")"
+            params.extend(exclude_tenants)
+        sql += " ORDER BY id ASC LIMIT %s"
+        params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [(r[0], Submission(submission_id=r[1], student_id=r[2],
+                                  question_id=r[3], answer=r[4])) for r in rows]
+
+    def save_grades(self, grades):
+        grades = list(grades)
+        if not grades:
+            return
+        try:
+            with self.conn.cursor() as cur:
+                for g in grades:
+                    cur.execute(
+                        """INSERT INTO grades
+                            (submission_id, item_ids, score, max_score, reason, tier,
+                             status, flags, model, provider, prompt_version, rubric_version)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (submission_id) DO UPDATE SET
+                            item_ids = EXCLUDED.item_ids, score = EXCLUDED.score,
+                            max_score = EXCLUDED.max_score, reason = EXCLUDED.reason,
+                            tier = EXCLUDED.tier, status = EXCLUDED.status,
+                            flags = EXCLUDED.flags, model = EXCLUDED.model,
+                            provider = EXCLUDED.provider, prompt_version = EXCLUDED.prompt_version,
+                            rubric_version = EXCLUDED.rubric_version, graded_at = NOW()""",
+                        (g.submission_id, Jsonb(list(g.item_ids)), g.score, g.max_score,
+                         g.reason, g.tier, g.status, Jsonb(list(g.flags)), g.model,
+                         g.provider, g.prompt_version, g.rubric_version),
+                    )
+                    cur.execute(
+                        "UPDATE submissions SET status = %s WHERE submission_id = %s",
+                        (g.status, g.submission_id),
+                    )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def bump_attempts(self, submission_ids):
+        ids = list(submission_ids)
+        if not ids:
+            return {}
+        out = {}
+        try:
+            with self.conn.cursor() as cur:
+                for sid in ids:
+                    cur.execute(
+                        "UPDATE submissions SET attempts = attempts + 1 "
+                        "WHERE submission_id = %s RETURNING attempts", (sid,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        out[sid] = row[0]
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return out
+
+    def get_attempts(self, submission_id):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT attempts FROM submissions WHERE submission_id = %s", (submission_id,))
+            row = cur.fetchone()
+        return row[0] if row else 0
+
+    def paused_tenants(self):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT tenant_id FROM tenants WHERE paused = true")
+            rows = cur.fetchall()
+        return [r[0] for r in rows]
+
+    def try_acquire_worker_lock(self):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (WORKER_LOCK_KEY,))
+            ok = cur.fetchone()[0]
+        self.conn.commit()
+        return bool(ok)class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""
 
     def __init__(self, conn) -> None:
@@ -615,3 +706,28 @@ class PgCacheStore:
             cur.execute("SELECT COUNT(*) FROM cache_entries")
             row = cur.fetchone()
         return int(row[0]) if row else 0
+
+    def put_many(self, items):
+        items = list(items)
+        if not items:
+            return
+        try:
+            with self.conn.cursor() as cur:
+                for key, hash_form, grade in items:
+                    if grade.status != "auto":
+                        raise ValueError("review grades must not be written to the cache")
+                    cur.execute("SELECT hash_form FROM cache_entries WHERE key = %s", (key,))
+                    existing = cur.fetchone()
+                    if existing is not None and existing[0] != hash_form:
+                        continue
+                    cur.execute(
+                        """INSERT INTO cache_entries (key, hash_form, grade_json)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (key) DO UPDATE SET
+                            hash_form = EXCLUDED.hash_form, grade_json = EXCLUDED.grade_json""",
+                        (key, hash_form, Jsonb(grade.model_dump(mode="json"))),
+                    )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise

@@ -59,3 +59,25 @@ class SqliteCacheStore:
     def __len__(self) -> int:
         row = self.conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()
         return int(row[0]) if row else 0
+
+    def put_many(self, items):
+        items = list(items)
+        if not items:
+            return
+        try:
+            for key, hash_form, grade in items:
+                if grade.status != "auto":
+                    raise ValueError("review grades must not be written to the cache")
+                existing = self.conn.execute(
+                    "SELECT hash_form FROM cache_entries WHERE key = ?", (key,),
+                ).fetchone()
+                if existing is not None and existing[0] != hash_form:
+                    continue
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO cache_entries (key, hash_form, grade_json) "
+                    "VALUES (?, ?, ?)", (key, hash_form, grade.model_dump_json()),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
