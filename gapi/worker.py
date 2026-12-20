@@ -13,6 +13,7 @@ everything review. This is the G2 contract end to end.
 
 from __future__ import annotations
 
+import json
 import os
 
 import argparse
@@ -20,6 +21,7 @@ import logging
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +42,7 @@ from .pipeline import Pipeline, PipelineConfig
 from .rubric import load_question, load_questions
 from .schema import Question
 from .store import SubmissionStore, open_cache, open_store
+from .tenants import split_namespaced
 
 logger = logging.getLogger("gapi.worker")
 
@@ -77,6 +80,7 @@ class GradeBuffer:
         self._buf: list = []
         self.cache_flush = None      # set per page to Pipeline.flush_cache
         self.total = 0
+        self.on_flush = None
 
     def add(self, grade) -> None:
         self._buf.append(grade)
@@ -92,6 +96,9 @@ class GradeBuffer:
         grades = self._buf
         self.store.save_grades(grades)
         self._buf = []
+        if self.on_flush is not None:
+            tids = {split_namespaced(g.submission_id)[0] for g in grades}
+            self.on_flush(tids)
 
 
 def _reacquire_lock(store) -> None:
@@ -115,6 +122,19 @@ def _flush_buffer(buffer, store) -> None:
             buffer.flush()
         else:
             raise
+
+def _emit_webhook_events(store, tenant_ids, paused):
+    if not hasattr(store, "enqueue_webhook_event"):
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for tid in sorted(tenant_ids):
+        if tid in paused:
+            continue
+        url = store.get_tenant_webhook(tid)
+        if not url:
+            continue
+        payload = json.dumps({"event": "grades.available", "tenant_id": tid, "at": now_iso})
+        store.enqueue_webhook_event(tid, payload, now_iso)
 
 def run_once(
     store: SubmissionStore,
@@ -151,6 +171,7 @@ def run_once(
     active_cache = cache if cache is not None else open_cache(store)
     paused = list(store.paused_tenants()) if hasattr(store, "paused_tenants") else []
     buffer = GradeBuffer(store, flush_every)
+    buffer.on_flush = lambda tids: _emit_webhook_events(store, tids, paused)
     pause_logged = False
 
     n_questions = 0

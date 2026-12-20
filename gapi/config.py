@@ -70,6 +70,7 @@ class Settings:
     worker_fetch: int = 20000
     flush_every: int = 500
     max_attempts: int = 3
+    webhook_interval_s: float = 15.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -205,6 +206,9 @@ class Settings:
         max_attempts = _int_env(env, "GAPI_MAX_ATTEMPTS", 3)
         if max_attempts < 1:
             raise ConfigError(f"max_attempts must be >= 1, got {max_attempts}")
+        webhook_interval_s = _float_env(env, "GAPI_WEBHOOK_INTERVAL_S", 15.0)
+        if webhook_interval_s <= 0:
+            raise ConfigError(f"webhook_interval_s must be > 0, got {webhook_interval_s}")
 
         if tenant_auth and require_auth:
             raise ConfigError(
@@ -242,6 +246,7 @@ class Settings:
             worker_fetch=worker_fetch,
             flush_every=flush_every,
             max_attempts=max_attempts,
+            webhook_interval_s=webhook_interval_s,
         )
 
 

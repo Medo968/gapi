@@ -102,12 +102,28 @@ def _migration_5_pg(cur) -> None:
     if cur.fetchone()[0] is not None:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_grades_graded_at ON grades(graded_at, submission_id)")
 
+def _migration_6_pg(cur) -> None:
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS webhook_url TEXT")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS webhook_outbox ("
+        "id BIGSERIAL PRIMARY KEY, "
+        "tenant_id TEXT NOT NULL, "
+        "payload TEXT NOT NULL, "
+        "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "attempts INTEGER NOT NULL DEFAULT 0, "
+        "next_attempt_at TIMESTAMPTZ, "
+        "delivered_at TIMESTAMPTZ, "
+        "dead BOOLEAN NOT NULL DEFAULT false, "
+        "last_error TEXT)"
+    )
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
     (3, _migration_3_pg),
     (4, _migration_4_pg),
     (5, _migration_5_pg),
+    (6, _migration_6_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -713,6 +729,57 @@ class PgStore:
                                   flags=list(r[7]), model=r[8], provider=r[9],
                                   prompt_version=r[10], rubric_version=r[11])
         return out
+
+    # ---- H10 ----
+    def set_tenant_webhook(self, tenant_id, url):
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE tenants SET webhook_url = %s WHERE tenant_id = %s", (url, tenant_id))
+            n = cur.rowcount
+        self.conn.commit()
+        if n == 0:
+            raise KeyError(tenant_id)
+
+    def get_tenant_webhook(self, tenant_id):
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT webhook_url FROM tenants WHERE tenant_id = %s", (tenant_id,))
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def enqueue_webhook_event(self, tenant_id, payload, now_iso):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM webhook_outbox WHERE tenant_id = %s AND delivered_at IS NULL AND attempts = 0",
+                (tenant_id,))
+            if cur.fetchone() is not None:
+                self.conn.commit()
+                return None
+            cur.execute(
+                "INSERT INTO webhook_outbox (tenant_id, payload, attempts, next_attempt_at, dead) "
+                "VALUES (%s, %s, 0, %s, false) RETURNING id", (tenant_id, payload, now_iso))
+            eid = cur.fetchone()[0]
+        self.conn.commit()
+        return eid
+
+    def webhook_due(self, now_iso, limit=100):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, tenant_id, payload, attempts FROM webhook_outbox "
+                "WHERE delivered_at IS NULL AND dead = false AND next_attempt_at <= %s "
+                "ORDER BY next_attempt_at, id LIMIT %s", (now_iso, int(limit)))
+            rows = cur.fetchall()
+        return [{"id": r[0], "tenant_id": r[1], "payload": r[2], "attempts": r[3]} for r in rows]
+
+    def webhook_mark_delivered(self, event_id, now_iso):
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE webhook_outbox SET delivered_at = %s WHERE id = %s", (now_iso, event_id))
+        self.conn.commit()
+
+    def webhook_mark_failed(self, event_id, attempts, next_attempt_at, last_error, dead):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE webhook_outbox SET attempts = %s, next_attempt_at = %s, last_error = %s, dead = %s WHERE id = %s",
+                (attempts, next_attempt_at, last_error, bool(dead), event_id))
+        self.conn.commit()
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

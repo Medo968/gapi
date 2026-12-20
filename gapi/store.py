@@ -125,12 +125,30 @@ def _migration_5_sqlite(cur) -> None:
     if "grades" in tables:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_grades_graded_at ON grades(graded_at, submission_id)")
 
+def _migration_6_sqlite(cur) -> None:
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(tenants)").fetchall()}
+    if "webhook_url" not in cols:
+        cur.execute("ALTER TABLE tenants ADD COLUMN webhook_url TEXT")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS webhook_outbox ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "tenant_id TEXT NOT NULL, "
+        "payload TEXT NOT NULL, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "attempts INTEGER NOT NULL DEFAULT 0, "
+        "next_attempt_at TEXT, "
+        "delivered_at TEXT, "
+        "dead INTEGER NOT NULL DEFAULT 0, "
+        "last_error TEXT)"
+    )
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
     (3, _migration_3_sqlite),
     (4, _migration_4_sqlite),
     (5, _migration_5_sqlite),
+    (6, _migration_6_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -239,6 +257,9 @@ class InMemorySubmissionStore:
         self._attempts: dict[str, int] = {}
         self._graded_at: dict[str, int] = {}
         self._grade_seq = 0
+        self._webhook_url: dict[str, str] = {}
+        self._outbox: list = []
+        self._outbox_seq = 0
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
@@ -485,6 +506,45 @@ class InMemorySubmissionStore:
             if sid in self._submissions and self._tenant.get(sid, "default") == tenant_id:
                 out[sid] = self._grades.get(sid)
         return out
+
+    # ---- H10 ----
+    def set_tenant_webhook(self, tenant_id, url):
+        if tenant_id not in self._tenants:
+            raise KeyError(tenant_id)
+        self._webhook_url[tenant_id] = url
+
+    def get_tenant_webhook(self, tenant_id):
+        return self._webhook_url.get(tenant_id)
+
+    def enqueue_webhook_event(self, tenant_id, payload, now_iso):
+        for e in self._outbox:
+            if e["tenant_id"] == tenant_id and e["delivered_at"] is None and e["attempts"] == 0:
+                return None
+        self._outbox_seq += 1
+        e = {"id": self._outbox_seq, "tenant_id": tenant_id, "payload": payload,
+             "attempts": 0, "next_attempt_at": now_iso, "delivered_at": None,
+             "dead": False, "last_error": None}
+        self._outbox.append(e)
+        return e["id"]
+
+    def webhook_due(self, now_iso, limit=100):
+        due = [e for e in self._outbox if e["delivered_at"] is None and not e["dead"]
+               and e["next_attempt_at"] is not None and e["next_attempt_at"] <= now_iso]
+        due.sort(key=lambda e: (e["next_attempt_at"], e["id"]))
+        return [dict(e) for e in due[: int(limit)]]
+
+    def webhook_mark_delivered(self, event_id, now_iso):
+        for e in self._outbox:
+            if e["id"] == event_id:
+                e["delivered_at"] = now_iso
+
+    def webhook_mark_failed(self, event_id, attempts, next_attempt_at, last_error, dead):
+        for e in self._outbox:
+            if e["id"] == event_id:
+                e["attempts"] = attempts
+                e["next_attempt_at"] = next_attempt_at
+                e["last_error"] = last_error
+                e["dead"] = bool(dead)
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -902,6 +962,46 @@ class SqliteStore:
                                   flags=json.loads(r[7]), model=r[8], provider=r[9],
                                   prompt_version=r[10], rubric_version=r[11])
         return out
+
+    # ---- H10 ----
+    def set_tenant_webhook(self, tenant_id, url):
+        cur = self.conn.execute("UPDATE tenants SET webhook_url = ? WHERE tenant_id = ?", (url, tenant_id))
+        self.conn.commit()
+        if cur.rowcount == 0:
+            raise KeyError(tenant_id)
+
+    def get_tenant_webhook(self, tenant_id):
+        row = self.conn.execute("SELECT webhook_url FROM tenants WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        return row[0] if row else None
+
+    def enqueue_webhook_event(self, tenant_id, payload, now_iso):
+        row = self.conn.execute(
+            "SELECT 1 FROM webhook_outbox WHERE tenant_id = ? AND delivered_at IS NULL AND attempts = 0",
+            (tenant_id,)).fetchone()
+        if row is not None:
+            return None
+        cur = self.conn.execute(
+            "INSERT INTO webhook_outbox (tenant_id, payload, attempts, next_attempt_at, dead) "
+            "VALUES (?, ?, 0, ?, 0)", (tenant_id, payload, now_iso))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def webhook_due(self, now_iso, limit=100):
+        rows = self.conn.execute(
+            "SELECT id, tenant_id, payload, attempts FROM webhook_outbox "
+            "WHERE delivered_at IS NULL AND dead = 0 AND next_attempt_at <= ? "
+            "ORDER BY next_attempt_at, id LIMIT ?", (now_iso, int(limit))).fetchall()
+        return [{"id": r[0], "tenant_id": r[1], "payload": r[2], "attempts": r[3]} for r in rows]
+
+    def webhook_mark_delivered(self, event_id, now_iso):
+        self.conn.execute("UPDATE webhook_outbox SET delivered_at = ? WHERE id = ?", (now_iso, event_id))
+        self.conn.commit()
+
+    def webhook_mark_failed(self, event_id, attempts, next_attempt_at, last_error, dead):
+        self.conn.execute(
+            "UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ?, last_error = ?, dead = ? WHERE id = ?",
+            (attempts, next_attempt_at, last_error, 1 if dead else 0, event_id))
+        self.conn.commit()
 
 # -------------------------------------------------- factory (P2-17) ------
 

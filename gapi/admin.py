@@ -13,6 +13,7 @@ import sys
 from .config import ConfigError, Settings
 from .store import open_store
 from .tenants import valid_tenant_id
+from .netguard import WebhookURLError, check_webhook_url
 
 
 def _new_key_id() -> str:
@@ -43,6 +44,9 @@ def main(argv=None, env=None) -> int:
     p_lim.add_argument("--burst", type=int, default=None)
     p_lim.add_argument("--daily-answers", type=int, default=None)
     p_lim.add_argument("--daily-chars", type=int, default=None)
+    p_wh = sub.add_parser("tenant-set-webhook")
+    p_wh.add_argument("--id", required=True)
+    p_wh.add_argument("--url", required=True)
 
     args = parser.parse_args(argv)
 
@@ -109,6 +113,18 @@ def main(argv=None, env=None) -> int:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
             print(f"limits set: {args.id}")
+            return 0
+        if args.cmd == "tenant-set-webhook":
+            if store.get_tenant(args.id) is None:
+                print(f"ERROR: unknown tenant: {args.id}", file=sys.stderr)
+                return 2
+            try:
+                check_webhook_url(args.url)
+            except WebhookURLError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            store.set_tenant_webhook(args.id, args.url)
+            print(f"webhook set: {args.id}")
             return 0
     finally:
         store.close()

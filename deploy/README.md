@@ -75,3 +75,12 @@ Worker exit codes: 0 clean, 2 config/question error, 3 fatal LLM, 4 storage,
 - [ ] Load balancer rate limit in front of the API
 - [ ] PgBouncer in front of Postgres (100K HTTP conns -> PgBouncer -> few hundred PG conns)
 - [ ] Postgres daily base backup to Object Storage; GAPI_STORAGE_ROOT backed up off-box
+
+## Webhooks (H10)
+
+Run exactly ONE `gapi-webhooks.service` instance (delivery is not idempotent across
+instances; a second instance could double-deliver). It shares `/etc/gapi/worker.env`
+and the same Postgres as the worker. `GAPI_WEBHOOK_INTERVAL_S` (default 15) sets the
+delivery loop interval. A webhook only notifies "new grades are available"; the tenant
+pulls them via `GET /v1/grades`. There is a small DNS-rebinding window between the
+netguard URL check and the connection; delivery re-validates right before connecting.
