@@ -87,7 +87,6 @@ class Pipeline:
         self.prompt_version = prompt_version
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.budget = budget
-        self.budget = budget
 
         self.calls = 0
         self.retry_calls = 0
@@ -161,15 +160,9 @@ class Pipeline:
         payload = build_payload(self.question, [g for _, g, _ in items])
         if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
             raise BudgetExceeded("run token cap reached")
-        if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
-            raise BudgetExceeded("run token cap reached")
         return payload
 
     def _record_usage(self, reply) -> None:
-        if self.budget is not None:
-            usage = getattr(reply, 'usage', None)
-            tokens = getattr(usage, 'total_tokens', 0) or 0
-            self.budget.record(tokens)
         if self.budget is not None:
             usage = getattr(reply, 'usage', None)
             tokens = getattr(usage, 'total_tokens', 0) or 0

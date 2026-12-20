@@ -4,7 +4,8 @@ One LLMClient protocol, two implementations:
 
   MockClient        offline and deterministic. Powers tests and the offline CLI.
   OpenRouterClient  live calls, Phase 1 target: DeepSeek V4.1 Flash through
-                    OpenRouter, pinned to Together, temperature 0, reasoning off.
+                    OpenRouter, provider selected by GAPI_PROVIDER_ONLY
+                    (default modelrun), temperature 0, reasoning off.
 
 Honoured here: timeout plus exponential backoff with jitter on 429 and 5xx,
 token usage parsed and logged on every call, and provider policy sent in every

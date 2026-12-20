@@ -41,12 +41,12 @@ def _sub(sid, answer="ans"):
 
 def test_pipeline_raises_budget_exceeded(make_question):
     q = make_question()
-    client = _CountingClient(tokens_per_call=100)
-    budget = Budget(cap=150)  # one call OK, second would exceed
+    client = _CountingClient(tokens_per_call=100, reply_text="1|-")
+    budget = Budget(cap=150)  # two calls fit; the third prepare must raise
     pipe = Pipeline(q, client, model="mock", provider="mock",
-                    config=PipelineConfig(batch_size=20, allow_small=True),
+                    config=PipelineConfig(batch_size=1, allow_small=True),
                     budget=budget)
-    subs = [_sub("1"), _sub("2")]
+    subs = [_sub("1", "alpha"), _sub("2", "beta"), _sub("3", "gamma")]
     with pytest.raises(BudgetExceeded):
         pipe.grade(subs)
 

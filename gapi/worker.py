@@ -1,13 +1,13 @@
-"""Phase 2 task 3 - hourly grader worker.
+"""Phase 2 task 3 - long-running grader worker loop.
 
 Reads pending submissions from a SubmissionStore, groups by question_id, runs
 Pipeline.grade() per question, writes grades back via store.save_grade().
 
-Dedup is per-run only: each Pipeline uses InMemoryCache by default. Identical
-answers within the same hour's call share one LLM call (Pipeline.grade()
-dedups before chunking). Cross-hour dedup needs a persistent CacheStore.
+Dedup is per-pass only: each Pipeline uses InMemoryCache by default. Identical
+answers within the same pass share one LLM call (Pipeline.grade() dedups
+before chunking). Cross-pass dedup needs a persistent CacheStore.
 
-LLMFatalError propagates: the caller (cron) must alert and stop, not mark
+LLMFatalError propagates: the supervisor must alert and stop, not mark
 everything review. This is the G2 contract end to end.
 """
 
@@ -34,7 +34,6 @@ from .llm import (
     OllamaClient,
     OpenRouterClient,
 )
-from .budget import Budget, BudgetExceeded
 from .budget import Budget, BudgetExceeded
 from .llm_gate import LLMGate
 from .observability import configure_logging
@@ -317,7 +316,7 @@ def main(argv=None, env=None) -> int:
     LLMFatalError (bad key, no credit, unknown model).
     """
     parser = argparse.ArgumentParser(
-        prog="gapi.worker", description="GAPI hourly grader worker (Phase 2)",
+        prog="gapi.worker", description="GAPI grader worker (long-running loop, Phase 2)",
     )
     parser.add_argument("--questions", required=True,
                         help="question JSON file or a directory of *.json")
