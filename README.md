@@ -42,3 +42,13 @@ Existing rows are NOT rewritten (no production data exists yet); ids without a
 prefix are treated as the `default` tenant. Tenant secrets are stored in the
 database in plain text because HMAC needs the raw secret; whether to encrypt
 them at rest is Medo's decision.
+
+## Known limitations
+
+- Items accepted into the WAL and then rejected by the store as `daily_limit`
+  stay in the WAL. After a crash, `replay_into_store` does not know the limits
+  and would insert them.
+- Namespacing does not rewrite existing rows; ids without a prefix belong to
+  tenant `default`.
+- The effective per-tenant rate limit is per API process, so it is multiplied
+  by the number of API processes; the load balancer limit is the global one.
