@@ -94,7 +94,10 @@ def _migration_3_pg(cur) -> None:
 
 
 def _migration_4_pg(cur) -> None:
-    cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")PG_MIGRATIONS = (
+    cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")
+
+
+PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
     (3, _migration_3_pg),
@@ -658,7 +661,10 @@ class PgStore:
             cur.execute("SELECT pg_try_advisory_lock(%s)", (WORKER_LOCK_KEY,))
             ok = cur.fetchone()[0]
         self.conn.commit()
-        return bool(ok)class PgCacheStore:
+        return bool(ok)
+
+
+class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""
 
     def __init__(self, conn) -> None:
