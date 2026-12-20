@@ -35,7 +35,7 @@ def build_app(settings: Settings) -> FastAPI:
     the /metrics endpoint. Attaches store/metrics/settings to app.state so
     tests and shutdown can reach them.
     """
-    store = open_store(settings.store_path)
+    store = open_store(settings.store_path, per_thread=True)
     if settings.wal_root:
         replay_on_startup(settings.wal_root, store)
     metrics = Metrics()

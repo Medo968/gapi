@@ -100,15 +100,15 @@ def test_build_app_calls_open_store(monkeypatch, tmp_path):
 
     fake = InMemorySubmissionStore()
     calls = []
-    def fake_open(path):
-        calls.append(path)
+    def fake_open(path, *, per_thread=False):
+        calls.append((path, per_thread))
         return fake
     monkeypatch.setattr(api_main, "open_store", fake_open)
 
     settings = Settings.from_env({"GAPI_STORE_PATH": str(tmp_path / "x.db")})
     app = api_main.build_app(settings)
     try:
-        assert calls == [str(tmp_path / "x.db")]
+        assert calls == [(str(tmp_path / "x.db"), True)]
         assert app.state.store is fake
     finally:
         fake.close()

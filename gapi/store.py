@@ -712,18 +712,27 @@ class SqliteStore:
 
 # -------------------------------------------------- factory (P2-17) ------
 
-def open_store(url_or_path: str):
+def open_store(url_or_path: str, *, per_thread: bool = False, connect_fn=None):
     """Open a SubmissionStore from a path or URL.
 
     Postgres URL (postgresql:// or postgres://) -> PgStore, migrations applied.
-    Anything else -> SqliteStore, migrations applied.
+    Anything else -> SqliteStore, migrations applied (per_thread is ignored).
+
+    per_thread=True (API): PgStore keeps one connection per request thread,
+    created lazily from the URL; close() closes them all. The worker keeps the
+    default per_thread=False (one shared connection, also used by PgCacheStore).
+    connect_fn(dsn) overrides psycopg.connect so tests need no Postgres.
     """
     if url_or_path.startswith(("postgresql://", "postgres://")):
-        import psycopg
         from .pg_store import PgStore, apply_pg_migrations
-        conn = psycopg.connect(url_or_path, autocommit=False)
+        if connect_fn is not None:
+            conn = connect_fn(url_or_path)
+        else:
+            import psycopg
+            conn = psycopg.connect(url_or_path, autocommit=False)
         apply_pg_migrations(conn)
-        return PgStore(conn, dsn=url_or_path)
+        return PgStore(conn, dsn=url_or_path, per_thread=per_thread,
+                       connect_fn=connect_fn)
     s = SqliteStore(url_or_path)
     apply_migrations(s.conn)
     return s

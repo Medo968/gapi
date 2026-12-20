@@ -8,6 +8,15 @@ Assumes Linux + systemd + Postgres 14+. No Docker.
 - **Server 2** - worker (hourly timer) + analytics (on-demand)
 - Both share the same Postgres (`GAPI_STORE_PATH`)
 
+## Postgres connections (H6b)
+
+The API uses one Postgres connection per request thread: up to about 40
+connections per API process (the default FastAPI/Starlette threadpool),
+opened lazily and all closed on shutdown. The worker keeps a single
+connection (shared with its cache store). Postgres `max_connections` must
+cover every API process plus the worker (e.g. 2 API processes -> about
+2*40 + 1 connections, with headroom for admin and monitoring).
+
 ## Install (both servers, adapted)
 
     sudo useradd -r -s /usr/sbin/nologin gapi

@@ -13,6 +13,8 @@ Requires: psycopg[binary]>=3.1. Tests: pytest -m postgres (see tests/test_pg_sto
 
 from __future__ import annotations
 
+import threading
+
 from psycopg.types.json import Jsonb
 
 from .schema import Grade, Submission
@@ -137,8 +139,17 @@ def apply_pg_migrations(conn) -> None:
 class PgStore:
     """SubmissionStore backed by a psycopg 3 connection."""
 
-    def __init__(self, conn, *, dsn: str | None = None) -> None:
-        self.conn = conn
+    def __init__(self, conn=None, *, dsn: str | None = None,
+                 per_thread: bool = False, connect_fn=None) -> None:
+        """One shared connection by default (worker: PgCacheStore shares it).
+
+        per_thread=True (API): each thread lazily gets its own connection,
+        created from the saved DSN via connect_fn(dsn) (default psycopg.connect).
+        The connection passed here belongs to the constructing thread; pass
+        conn=None to create every connection lazily. All connections are
+        tracked in a locked list so close() closes them all. A closed
+        per-thread connection is replaced on next use.
+        """
         if dsn is not None:
             self._dsn = dsn
         else:
@@ -146,20 +157,77 @@ class PgStore:
                 self._dsn = conn.info.dsn
             except Exception:
                 self._dsn = None
+        self._per_thread = bool(per_thread)
+        self._connect_fn = connect_fn
+        self._conn = None            # shared connection (per_thread=False)
+        self._local = None           # threading.local (per_thread=True)
+        self._all_conns: list = []
+        self._conns_lock = threading.Lock()
+        if self._per_thread:
+            self._local = threading.local()
+            if conn is not None:
+                self._local.conn = conn
+                with self._conns_lock:
+                    self._all_conns.append(conn)
+        else:
+            self._conn = conn
+
+    def _new_conn(self):
+        """Open one connection via connect_fn(dsn) or psycopg against the DSN."""
+        if self._connect_fn is not None:
+            return self._connect_fn(self._dsn)
+        if not self._dsn:
+            raise RuntimeError("PgStore: no DSN available to open a connection")
+        import psycopg
+        return psycopg.connect(self._dsn, autocommit=False)
+
+    @property
+    def conn(self):
+        """The calling thread's connection (per_thread) or the shared one."""
+        if not self._per_thread:
+            return self._conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None or getattr(conn, "closed", False):
+            conn = self._new_conn()
+            self._local.conn = conn
+            with self._conns_lock:
+                self._all_conns.append(conn)
+        return conn
 
     def close(self) -> None:
-        self.conn.close()
+        if not self._per_thread:
+            self._conn.close()
+            return
+        with self._conns_lock:
+            conns, self._all_conns = self._all_conns, []
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def reconnect(self) -> None:
-        """Close the current connection and open a fresh one against the saved DSN."""
-        if not self._dsn:
+        """Close the calling thread's connection and open a fresh one against
+        the saved DSN. With per_thread, other threads keep their connections.
+        """
+        if not self._dsn and self._connect_fn is None:
             raise RuntimeError("PgStore.reconnect: no DSN available")
+        if self._per_thread:
+            old = getattr(self._local, "conn", None)
+        else:
+            old = self._conn
         try:
-            self.conn.close()
+            if old is not None:
+                old.close()
         except Exception:
             pass
-        import psycopg
-        self.conn = psycopg.connect(self._dsn, autocommit=False)
+        new = self._new_conn()
+        if self._per_thread:
+            self._local.conn = new
+            with self._conns_lock:
+                self._all_conns.append(new)
+        else:
+            self._conn = new
 
     def enqueue(self, submission: Submission) -> bool:
         with self.conn.cursor() as cur:
