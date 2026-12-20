@@ -9,6 +9,10 @@ time per id; a poller reads GET /v1/grades from its cursor every second and reco
 the first time each id is seen; the worker grades in-process. --crash-at-call K makes
 the K-th LLM call raise a non-LLM exception inside the worker run; the harness catches
 it and calls run_once again.
+
+Note: SQLite graded_at has one-second resolution, so a crash-regrade within the same
+second can sort before an advancing cursor. The poller therefore re-scans from the
+start once it catches up, so no regraded row is missed.
 """
 
 from __future__ import annotations
@@ -205,6 +209,7 @@ def run_loadtest(*, students=50, answers_per_student=6, unique_ratio=1.0, questi
                                 first_seen.setdefault(f"{tid}/{g['submission_id']}", now)
                         cursors[tid] = b["next"]
                         if not b["has_more"]:
+                            cursors[tid] = ""  # caught up: re-scan next pass (same-second regrades)
                             break
                 stop_poll.wait(poll_interval)
 
