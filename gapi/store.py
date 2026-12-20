@@ -235,7 +235,7 @@ class InMemorySubmissionStore:
                 if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
                     return "daily_limit"
         result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
-        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+        if result == "accepted" and day is not None:
             self._record_usage(tenant_id, day, answer_chars)
         return result
 
@@ -268,18 +268,38 @@ class InMemorySubmissionStore:
 
 
     def enqueue_many_checked(self, items):
+        if not hasattr(self, "_usage"):
+            self._usage = {}
+        pending_usage: dict[tuple[str, str], list[int]] = {}
         results = []
         for item in items:
             if len(item) == 3:
                 sub, tid, ch = item
-                results.append(self.enqueue_checked(sub, tenant_id=tid, content_hash=ch))
+                day = None
+                answer_chars = 0
+                max_answers = None
+                max_chars = None
             else:
                 sub, tid, ch, day, answer_chars, max_answers, max_chars = item
-                results.append(self.enqueue_checked(
-                    sub, tenant_id=tid, content_hash=ch,
-                    day=day, answer_chars=answer_chars,
-                    max_answers=max_answers, max_chars=max_chars,
-                ))
+            if day is not None and (max_answers is not None or max_chars is not None):
+                if not self._submission_exists(sub.submission_id):
+                    base_a, base_c = self._usage.get((tid, day), (0, 0))
+                    inc_a, inc_c = pending_usage.get((tid, day), [0, 0])
+                    used_a, used_c = base_a + inc_a, base_c + inc_c
+                    if (max_answers is not None and used_a >= max_answers) or (
+                        max_chars is not None and used_c + answer_chars > max_chars
+                    ):
+                        results.append("daily_limit")
+                        continue
+            res = self._enqueue_checked_raw(sub, tenant_id=tid, content_hash=ch)
+            results.append(res)
+            if res == "accepted" and day is not None:
+                acc = pending_usage.setdefault((tid, day), [0, 0])
+                acc[0] += 1
+                acc[1] += answer_chars
+        for (tid, day), (da, dc) in pending_usage.items():
+            prev_a, prev_c = self._usage.get((tid, day), (0, 0))
+            self._usage[(tid, day)] = (prev_a + da, prev_c + dc)
         return results
 
     def _record_usage(self, tenant_id, day, chars):
@@ -418,7 +438,7 @@ class SqliteStore:
                 if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
                     return "daily_limit"
         result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
-        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+        if result == "accepted" and day is not None:
             self._record_usage(tenant_id, day, answer_chars)
         return result
 
@@ -473,6 +493,7 @@ class SqliteStore:
 
     def enqueue_many_checked(self, items):
         results = []
+        pending_usage: dict[tuple[str, str], list[int]] = {}
         try:
             for item in items:
                 if len(item) == 3:
@@ -482,7 +503,16 @@ class SqliteStore:
                     sub, tid, ch, day, answer_chars, max_answers, max_chars = item
                 if day is not None and (max_answers is not None or max_chars is not None):
                     if not self._submission_exists(sub.submission_id):
-                        if self._check_usage(tid, day, answer_chars, max_answers, max_chars):
+                        row = self.conn.execute(
+                            "SELECT answers, chars FROM tenant_usage WHERE tenant_id = ? AND day = ?",
+                            (tid, day),
+                        ).fetchone()
+                        base_a, base_c = (row[0], row[1]) if row else (0, 0)
+                        inc_a, inc_c = pending_usage.get((tid, day), [0, 0])
+                        used_a, used_c = base_a + inc_a, base_c + inc_c
+                        if (max_answers is not None and used_a >= max_answers) or (
+                            max_chars is not None and used_c + answer_chars > max_chars
+                        ):
                             results.append("daily_limit")
                             continue
                 cur = self.conn.execute(
@@ -492,12 +522,10 @@ class SqliteStore:
                 )
                 if cur.rowcount == 1:
                     results.append("accepted")
-                    if day is not None and (max_answers is not None or max_chars is not None):
-                        self.conn.execute(
-                            "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (?, ?, 1, ?) "
-                            "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = answers + 1, chars = chars + excluded.chars",
-                            (tid, day, answer_chars),
-                        )
+                    if day is not None:
+                        acc = pending_usage.setdefault((tid, day), [0, 0])
+                        acc[0] += 1
+                        acc[1] += answer_chars
                 else:
                     row = self.conn.execute(
                         "SELECT content_hash FROM submissions WHERE submission_id = ?",
@@ -508,6 +536,12 @@ class SqliteStore:
                         results.append("duplicate")
                     else:
                         results.append("conflict")
+            for (tid, day), (da, dc) in pending_usage.items():
+                self.conn.execute(
+                    "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = answers + excluded.answers, chars = chars + excluded.chars",
+                    (tid, day, da, dc),
+                )
             self.conn.commit()
         except Exception:
             self.conn.rollback()

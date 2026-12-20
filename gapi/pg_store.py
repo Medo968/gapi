@@ -182,7 +182,7 @@ class PgStore:
                 if self._check_usage(tenant_id, day, answer_chars, max_answers, max_chars):
                     return "daily_limit"
         result = self._enqueue_checked_raw(submission, tenant_id=tenant_id, content_hash=content_hash)
-        if result == "accepted" and day is not None and (max_answers is not None or max_chars is not None):
+        if result == "accepted" and day is not None:
             self._record_usage(tenant_id, day, answer_chars)
         return result
 
@@ -238,6 +238,7 @@ class PgStore:
 
     def enqueue_many_checked(self, items):
         results = []
+        pending_usage: dict[tuple[str, str], list[int]] = {}
         try:
             for item in items:
                 if len(item) == 3:
@@ -259,13 +260,10 @@ class PgStore:
                     n = cur.rowcount
                 if n == 1:
                     results.append("accepted")
-                    if day is not None and (max_answers is not None or max_chars is not None):
-                        with self.conn.cursor() as cur:
-                            cur.execute(
-                                "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, 1, %s) "
-                                "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = tenant_usage.answers + 1, chars = tenant_usage.chars + excluded.chars",
-                                (tid, day, answer_chars),
-                            )
+                    if day is not None:
+                        acc = pending_usage.setdefault((tid, day), [0, 0])
+                        acc[0] += 1
+                        acc[1] += answer_chars
                 else:
                     with self.conn.cursor() as cur:
                         cur.execute(
@@ -278,6 +276,13 @@ class PgStore:
                         results.append("duplicate")
                     else:
                         results.append("conflict")
+            for (tid, day), (da, dc) in pending_usage.items():
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT(tenant_id, day) DO UPDATE SET answers = tenant_usage.answers + EXCLUDED.answers, chars = tenant_usage.chars + EXCLUDED.chars",
+                        (tid, day, da, dc),
+                    )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
