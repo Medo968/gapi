@@ -121,22 +121,22 @@ def test_wal_survives_store_loss_and_replays(tmp_path):
 # ---- WAL order: WAL before store means a crash between them is recoverable ----
 
 def test_wal_written_before_store_enqueue(tmp_path, monkeypatch):
-    """If store.enqueue raises after the WAL write, the WAL file must still
-    contain the submission ? that is the whole point of a write-ahead log."""
+    """If store.enqueue_many_checked raises after the WAL write, the WAL file must still
+    contain the submission - that is the whole point of a write-ahead log."""
     store = InMemorySubmissionStore()
     wal_root = tmp_path / "wal"
 
-    def explode(_sub):
+    def explode(_items):
         raise RuntimeError("simulated store crash")
 
-    monkeypatch.setattr(store, "enqueue", explode)
+    monkeypatch.setattr(store, "enqueue_many_checked", explode)
     client = TestClient(create_app(store, wal_root=wal_root))
 
-    with pytest.raises(RuntimeError, match="simulated store crash"):
-        client.post("/v1/submissions", json={"submissions": [_payload("S1", answer="precious")]})
+    resp = client.post("/v1/submissions", json={"submissions": [_payload("S1", answer="precious")]})
+    assert resp.status_code == 503
 
     files = list_pending_wal_files(wal_root)
-    assert files, "WAL must have been written before store.enqueue raised"
+    assert files, "WAL must have been written before store enqueue raised"
     subs = read_wal_file(files[0])
     assert [s.submission_id for s in subs] == ["S1"]
     assert subs[0].answer == "precious"

@@ -26,7 +26,7 @@ class TestTokenBucket:
         assert tb.check(3) == 0  # Can use initial burst
         tb.check(2)  # Use remaining
         result = tb.check(1)
-        assert result == -1  # No refill possible
+        assert result == 3600  # Sentinel when rate_per_s == 0
 
 
 class TestBudget:

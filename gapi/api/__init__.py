@@ -190,12 +190,18 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         if tenant.paused:
             raise HTTPException(status_code=403, detail="tenant paused")
         if tenant_auth and tenant.rate_per_s is not None:
-            burst = tenant.burst or 1
+            burst = max(1, math.ceil(tenant.rate_per_s)) if tenant.burst is None else tenant.burst
+            cost = len(batch.submissions)
+            if cost > burst:
+                return JSONResponse(
+                    {"detail": "batch exceeds tenant burst"},
+                    status_code=413,
+                )
             b = _buckets.get(tenant.tenant_id)
             if b is None or b.rate_per_s != tenant.rate_per_s or b.burst != burst:
                 b = TokenBucket(tenant.rate_per_s, burst, clock=clock)
                 _buckets[tenant.tenant_id] = b
-            wait = b.check(1)
+            wait = b.check(cost)
             if wait > 0:
                 return JSONResponse(
                     {"detail": "rate limit exceeded"},
