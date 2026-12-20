@@ -99,3 +99,12 @@ Env vars: see .env.example and deploy/*.env.example. New in Fix Pass 6:
 GAPI_LLM_CONCURRENCY / GAPI_LLM_MAX_RPS / GAPI_LLM_MAX_TPM (H7),
 GAPI_WORKER_FETCH / GAPI_FLUSH_EVERY / GAPI_MAX_ATTEMPTS / GAPI_INTERVAL_S=30 (H8),
 GAPI_WEBHOOK_INTERVAL_S (H10).
+
+## Run token cap (J2)
+
+`GAPI_RUN_TOKEN_CAP` (default 0 = unlimited) caps LLM tokens counted since the
+worker process started. `worker.main` creates one Budget and every Pipeline in
+every pass shares it. At the cap the worker exits 5 and systemd does NOT restart
+it (`RestartPreventExitStatus` already lists 5): the operator raises the cap and
+restarts the service. In-flight calls may overshoot the cap by up to
+`GAPI_LLM_CONCURRENCY` batches.

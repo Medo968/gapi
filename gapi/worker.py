@@ -150,6 +150,7 @@ def run_once(
     flush_every: int = 500,
     max_attempts: int = 3,
     pause_file: str | None = None,
+    budget: Budget | None = None,
 ) -> RunStats:
     """H8: grade pending submissions in keyset pages with batched writes.
 
@@ -204,6 +205,7 @@ def run_once(
                 config=PipelineConfig(batch_size=batch_size,
                                       max_answer_chars=max_answer_chars,
                                       concurrency=concurrency),
+                budget=budget,
             )
             buffer.cache_flush = pipe.flush_cache
             transient: list = []
@@ -261,6 +263,7 @@ def loop(
     sleep: Callable[[float], None] = time.sleep,
     iterations: int | None = None,
     pause_file: str | None = None,
+    budget: Budget | None = None,
 ) -> None:
     """H8: after a pass that did work, run another immediately; only when a
     pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
@@ -276,6 +279,7 @@ def loop(
             concurrency=concurrency, worker_fetch=worker_fetch,
             flush_every=flush_every, max_attempts=max_attempts,
             pause_file=pause_file,
+            budget=budget,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -343,6 +347,7 @@ def main(argv=None, env=None) -> int:
 
     gate = LLMGate(max_rps=settings.llm_max_rps, max_tpm=settings.llm_max_tpm)
     client = build_client(settings, gate=gate)
+    budget = Budget(settings.run_token_cap)
     logger.info(
         "worker: llm concurrency=%d max_rps=%s max_tpm=%s (0 = unlimited)",
         settings.llm_concurrency, settings.llm_max_rps, settings.llm_max_tpm,
@@ -362,6 +367,7 @@ def main(argv=None, env=None) -> int:
             worker_fetch=settings.worker_fetch, flush_every=settings.flush_every,
             max_attempts=settings.max_attempts, pause_file=settings.pause_file,
             iterations=1 if args.once else None,
+            budget=budget,
         )
     except WorkerLockLost as exc:
         print(f"LOCK: {exc}", file=sys.stderr)

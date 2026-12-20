@@ -134,7 +134,12 @@ class MockClient:
         self,
         responder: Callable[[str], str] | None = None,
         mode: str = "dash",
+        *,
+        tokens_per_call: int = 0,
     ):
+        if tokens_per_call < 0:
+            raise ValueError("tokens_per_call must be >= 0")
+        self._tokens_per_call = tokens_per_call
         if responder is not None:
             self._responder = responder
         elif mode == "dash":
@@ -149,7 +154,11 @@ class MockClient:
             text=self._responder(prompt),
             model="mock",
             provider="mock",
-            usage=TokenUsage(),
+            usage=TokenUsage(
+                prompt_tokens=self._tokens_per_call,
+                completion_tokens=0,
+                total_tokens=self._tokens_per_call,
+            ),
         )
 
 
