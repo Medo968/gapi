@@ -172,6 +172,7 @@ class OpenRouterClient:
         backoff_cap: float = 30.0,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        gate=None,
     ):
         if not api_key:
             raise ValueError("an OpenRouter api key is required")
@@ -181,6 +182,7 @@ class OpenRouterClient:
         self._backoff_base = backoff_base
         self._backoff_cap = backoff_cap
         self._sleep = sleep
+        self._gate = gate
         self._headers = {
             "Authorization": f"Bearer {api_key}",
             "X-Title": "GAPI",
@@ -237,8 +239,11 @@ class OpenRouterClient:
     def complete(self, prompt: str) -> LLMReply:
         payload = self._payload(prompt)
         max_attempts = self.max_retries + 1
+        est_tokens = len(prompt) // 3
 
         for attempt in range(1, max_attempts + 1):
+            if self._gate is not None:
+                self._gate.acquire(est_tokens)
             try:
                 response = self._client.post(self.url, json=payload, headers=self._headers)
             except httpx.TransportError as exc:
@@ -296,7 +301,10 @@ class OpenRouterClient:
                     )
                     self._sleep(delay)
                     continue
-                return self._reply(data)
+                reply = self._reply(data)
+                if self._gate is not None:
+                    self._gate.adjust(reply.usage.total_tokens - est_tokens)
+                return reply
 
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt >= max_attempts:
@@ -309,6 +317,8 @@ class OpenRouterClient:
                 retry_after = self._retry_after(response)
                 if retry_after is not None:
                     delay = max(delay, retry_after)
+                if self._gate is not None:
+                    self._gate.penalize(delay)
                 logger.warning(
                     "retrying after HTTP %d (attempt %d/%d, sleep %.1fs)",
                     response.status_code, attempt, max_attempts, delay,

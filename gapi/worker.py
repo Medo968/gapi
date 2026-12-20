@@ -34,6 +34,7 @@ from .llm import (
 )
 from .budget import Budget, BudgetExceeded
 from .budget import Budget, BudgetExceeded
+from .llm_gate import LLMGate
 from .observability import configure_logging
 from .pipeline import Pipeline, PipelineConfig
 from .rubric import load_question, load_questions
@@ -69,6 +70,7 @@ def run_once(
     batch_size: int = 20,
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
+    concurrency: int = 1,
 ) -> RunStats:
     """Grade one round of pending submissions.
 
@@ -111,7 +113,7 @@ def run_once(
             question, client,
             model=model, provider=provider,
             cache=active_cache,
-            config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars),
+            config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars, concurrency=concurrency),
         )
         try:
             pipe.grade(subs, on_grade=store.save_grade)
@@ -128,7 +130,7 @@ def run_once(
                     question, client,
                     model=model, provider=provider,
                     cache=active_cache,
-                    config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars),
+                    config=PipelineConfig(batch_size=batch_size, max_answer_chars=max_answer_chars, concurrency=concurrency),
                 )
                 pipe.grade(subs, on_grade=store.save_grade)
             else:
@@ -148,6 +150,7 @@ def loop(
     batch_size: int = 20,
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
+    concurrency: int = 1,
     interval_s: float = 3600.0,
     sleep: Callable[[float], None] = time.sleep,
     iterations: int | None = None,
@@ -171,6 +174,7 @@ def loop(
             store, questions, client_factory,
             model=model, provider=provider, batch_size=batch_size,
             cache=active_cache, max_answer_chars=max_answer_chars,
+            concurrency=concurrency,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -184,7 +188,7 @@ def loop(
 
 # ----------------------------------------------------- entry point (P2-14) --
 
-def build_client(settings: Settings) -> LLMClient:
+def build_client(settings: Settings, gate=None) -> LLMClient:
     """Build a client based on settings.provider.
 
     For openrouter, provider_only=(settings.provider_only,) is passed so the
@@ -199,6 +203,7 @@ def build_client(settings: Settings) -> LLMClient:
             api_key=settings.openrouter_key,
             model=settings.model,
             provider_only=(settings.provider_only,),
+            gate=gate,
         )
     raise ValueError(f"unknown provider {settings.provider!r}")
 
@@ -235,13 +240,20 @@ def main(argv=None, env=None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    gate = LLMGate(max_rps=settings.llm_max_rps, max_tpm=settings.llm_max_tpm)
+    client = build_client(settings, gate=gate)
+    logger.info(
+        "worker: llm concurrency=%d max_rps=%s max_tpm=%s (0 = unlimited)",
+        settings.llm_concurrency, settings.llm_max_rps, settings.llm_max_tpm,
+    )
     store = open_store(settings.store_path)
     try:
         loop(
-            store, questions, lambda _question: build_client(settings),
+            store, questions, lambda _question: client,
             model=settings.model, provider=settings.provider,
             batch_size=settings.batch_size, interval_s=settings.interval_s,
             max_answer_chars=settings.max_answer_chars,
+            concurrency=settings.llm_concurrency,
             iterations=1 if args.once else None,
         )
     except BudgetExceeded as exc:
@@ -257,6 +269,8 @@ def main(argv=None, env=None) -> int:
         raise
     finally:
         store.close()
+        if hasattr(client, "close"):
+            client.close()
     return 0
 
 

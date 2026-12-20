@@ -18,10 +18,13 @@ key, refresh the cache, apply to later runs, and log who / when / why.
 from __future__ import annotations
 
 import logging
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Sequence
 
+from .budget import BudgetExceeded
 from .cache import CacheStore, InMemoryCache, restamp
 from .hashing import question_cache_key
 from .llm import LLMClient, LLMError, LLMFatalError, LLMReply
@@ -41,8 +44,11 @@ class PipelineConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     allow_small: bool = False
     max_answer_chars: int | None = None
+    concurrency: int = 1
 
     def __post_init__(self):
+        if not 1 <= self.concurrency <= 64:
+            raise ValueError("concurrency must be between 1 and 64")
         if self.allow_small:
             if not 1 <= self.batch_size <= 50:
                 raise ValueError("batch_size must be between 1 and 50")
@@ -137,68 +143,66 @@ class Pipeline:
             self.cache.put(key, hash_form, grade)
 
     # -- batching ------------------------------------------------------------
-    def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
+    def _prepare_payload(self, items: list[tuple[str, str, str]]) -> str:
+        """Build the prompt and enforce the run token cap (calling thread)."""
         payload = build_payload(self.question, [g for _, g, _ in items])
         if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
-            from .budget import BudgetExceeded
             raise BudgetExceeded("run token cap reached")
         if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
-            from .budget import BudgetExceeded
             raise BudgetExceeded("run token cap reached")
-        try:
-            reply = self.client.complete(payload)
-            if self.budget is not None:
-                usage = getattr(reply, 'usage', None)
-                tokens = getattr(usage, 'total_tokens', 0) or 0
-                self.budget.record(tokens)
-            if self.budget is not None:
-                usage = getattr(reply, 'usage', None)
-                tokens = getattr(usage, 'total_tokens', 0) or 0
-                self.budget.record(tokens)
-        except LLMFatalError:
-            # G2: configuration errors must not be retried and must not be
-            # swallowed as review/llm_error. Propagate to the caller.
-            raise
-        except LLMError as exc:
-            if exc.status in (400, 413, 422):
-                # H2: a 400/413/422 is caused by specific answer(s), not the
-                # whole batch. Bisect to isolate the offender instead of
-                # poisoning every innocent answer with llm_error. Each half is
-                # a fresh batch (attempt 1); recursion ends at single answers.
-                if len(items) > 1:
-                    mid = len(items) // 2
-                    self._run_batch(items[:mid], results, attempt=1)
-                    self._run_batch(items[mid:], results, attempt=1)
-                    return
-                key, grader, _ = items[0]
-                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
-                results[key] = grade.model_copy(update={
-                    "status": "review",
-                    "tier": 3,
-                    "flags": list(grade.flags) + ["rejected_by_provider"],
-                })
+        return payload
+
+    def _record_usage(self, reply) -> None:
+        if self.budget is not None:
+            usage = getattr(reply, 'usage', None)
+            tokens = getattr(usage, 'total_tokens', 0) or 0
+            self.budget.record(tokens)
+        if self.budget is not None:
+            usage = getattr(reply, 'usage', None)
+            tokens = getattr(usage, 'total_tokens', 0) or 0
+            self.budget.record(tokens)
+
+    def _complete_only(self, payload: str) -> LLMReply:
+        """The ONLY code that runs in a pool thread: the network call itself."""
+        return self.client.complete(payload)
+
+    def _process_error(self, items, results, attempt, exc, enqueue) -> None:
+        """Handle an LLMError in the calling thread. enqueue(items, attempt)
+        resubmits work: serial path recurses, concurrent path uses the pool."""
+        if exc.status in (400, 413, 422):
+            if len(items) > 1:
+                mid = len(items) // 2
+                enqueue(items[:mid], 1)
+                enqueue(items[mid:], 1)
                 return
-            logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
-            if attempt == 1:
-                self.retry_calls += 1
-                self._run_batch(items, results, attempt=2)
-                return
-            for key, grader, _ in items:
-                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
-                results[key] = grade.model_copy(update={
-                    "status": "review",
-                    "flags": list(grade.flags) + ["llm_error", "retry_exhausted"],
-                })
+            key, grader, _ = items[0]
+            grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
+            results[key] = grade.model_copy(update={
+                "status": "review",
+                "tier": 3,
+                "flags": list(grade.flags) + ["rejected_by_provider"],
+            })
             return
+        logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
+        if attempt == 1:
+            self.retry_calls += 1
+            enqueue(items, 2)
+            return
+        for key, grader, _ in items:
+            grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
+            results[key] = grade.model_copy(update={
+                "status": "review",
+                "flags": list(grade.flags) + ["llm_error", "retry_exhausted"],
+            })
+
+    def _process_reply(self, items, results, attempt, reply, enqueue) -> None:
+        """All parsing, grading and caching happen here, in the calling thread."""
         self.calls += 1
-        # G1: a truncated reply is never trusted. Retry the whole batch once;
-        # if it is still truncated, every answer becomes review with the
-        # "truncated" flag and nothing from it is cached.
         if reply.truncated:
             if attempt == 1:
                 self.retry_calls += 1
                 logger.info("truncated reply; retrying %d answer(s)", len(items))
-                self._run_batch(items, results, attempt=2)
+                enqueue(items, 2)
                 return
             for key, grader, _ in items:
                 grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=reply)
@@ -230,7 +234,7 @@ class Pipeline:
         if attempt == 1:
             self.retry_calls += 1
             logger.info("retrying %d answer(s) in a new batch (dirty=%s)", len(retry_items), parsed.dirty)
-            self._run_batch(retry_items, results, attempt=2)
+            enqueue(retry_items, 2)
             return
 
         for key, grader, _ in retry_items:
@@ -238,6 +242,90 @@ class Pipeline:
                 "PENDING", grader, (), tier=3, reply=reply,
                 validation_failed=True, extra_flags=("retry_exhausted",),
             )
+
+    def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
+        """Serial path (concurrency=1): exactly the old recursive behaviour."""
+        payload = self._prepare_payload(items)
+        try:
+            reply = self.client.complete(payload)
+            self._record_usage(reply)
+        except LLMFatalError:
+            raise
+        except LLMError as exc:
+            self._process_error(items, results, attempt, exc,
+                                lambda it, at: self._run_batch(it, results, at))
+            return
+        self._process_reply(items, results, attempt, reply,
+                            lambda it, at: self._run_batch(it, results, at))
+
+    def _run_concurrent(self, pending, results, emit_for_key) -> None:
+        """H7: at most config.concurrency calls in flight. Pool threads run
+        ONLY client.complete(payload); parsing, grading, caching, retries,
+        bisection and on_grade all run here in the calling thread, so the
+        database connection is never used from a pool thread.
+
+        Fatal stop: on LLMFatalError or BudgetExceeded we stop submitting,
+        shutdown(wait=True, cancel_futures=True), discard the results of calls
+        still in flight and re-raise. Bounded waste: at most `concurrency`
+        in-flight batches are thrown away; their rows stay pending and are
+        regraded later. Grades already handled for fully finished chunks stay
+        saved (emitted); a partially finished chunk is not emitted, exactly
+        like the serial path when a fatal raises mid-chunk.
+        """
+        concurrency = self.config.concurrency
+        chunks = list(_chunks(pending, self.config.batch_size))
+        queue: deque = deque((i, chunk, 1) for i, chunk in enumerate(chunks))
+        outstanding = {i: 1 for i in range(len(chunks))}
+        inflight: dict = {}
+        fatal: BaseException | None = None
+
+        def enqueue(root: int):
+            def _enq(items, attempt):
+                queue.append((root, items, attempt))
+                outstanding[root] += 1
+            return _enq
+
+        pool = ThreadPoolExecutor(max_workers=concurrency)
+        try:
+            while fatal is None and (queue or inflight):
+                while queue and len(inflight) < concurrency:
+                    root, items, attempt = queue.popleft()
+                    try:
+                        payload = self._prepare_payload(items)
+                    except BudgetExceeded as exc:
+                        fatal = exc
+                        break
+                    fut = pool.submit(self._complete_only, payload)
+                    inflight[fut] = (root, items, attempt)
+                if fatal is not None or not inflight:
+                    break
+                done, _ = wait(set(inflight), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    root, items, attempt = inflight.pop(fut)
+                    exc = fut.exception()
+                    if exc is not None:
+                        if isinstance(exc, (LLMFatalError, BudgetExceeded)):
+                            fatal = exc
+                            break
+                        if isinstance(exc, LLMError):
+                            self._process_error(items, results, attempt, exc, enqueue(root))
+                        else:
+                            fatal = exc
+                            break
+                    else:
+                        reply = fut.result()
+                        self._record_usage(reply)
+                        self._process_reply(items, results, attempt, reply, enqueue(root))
+                    outstanding[root] -= 1
+                    if outstanding[root] == 0:
+                        for key, _, _ in chunks[root]:
+                            emit_for_key(key)
+                    if fatal is not None:
+                        break
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        if fatal is not None:
+            raise fatal
 
     # -- public --------------------------------------------------------------
     def grade(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
@@ -318,10 +406,13 @@ class Pipeline:
             pending.append((key, grader, hash_form))
 
         # Phase 2: batch the pending items, emit per-chunk as soon as known
-        for chunk in _chunks(pending, self.config.batch_size):
-            self._run_batch(chunk, results, attempt=1)
-            for key, _, _ in chunk:
-                emit_for_key(key)
+        if self.config.concurrency == 1:
+            for chunk in _chunks(pending, self.config.batch_size):
+                self._run_batch(chunk, results, attempt=1)
+                for key, _, _ in chunk:
+                    emit_for_key(key)
+        else:
+            self._run_concurrent(pending, results, emit_for_key)
 
         # Phase 3: build final output in input order (no callback here)
         out: list[Grade] = []

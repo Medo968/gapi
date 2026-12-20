@@ -64,6 +64,9 @@ class Settings:
     tenant_auth: bool
     auth_skew_s: int
     metrics_token: str | None
+    llm_concurrency: int = 4
+    llm_max_rps: float = 0.0
+    llm_max_tpm: float = 0.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -178,6 +181,18 @@ class Settings:
             raise ConfigError(
                 f"run_token_cap must be >= 0, got {run_token_cap}"
             )
+        llm_concurrency = _int_env(env, "GAPI_LLM_CONCURRENCY", 4)
+        if not 1 <= llm_concurrency <= 64:
+            raise ConfigError(
+                f"llm_concurrency must be 1..64, got {llm_concurrency}"
+            )
+        llm_max_rps = _float_env(env, "GAPI_LLM_MAX_RPS", 0.0)
+        if llm_max_rps < 0:
+            raise ConfigError(f"llm_max_rps must be >= 0, got {llm_max_rps}")
+        llm_max_tpm = _float_env(env, "GAPI_LLM_MAX_TPM", 0.0)
+        if llm_max_tpm < 0:
+            raise ConfigError(f"llm_max_tpm must be >= 0, got {llm_max_tpm}")
+
         if tenant_auth and require_auth:
             raise ConfigError(
                 "GAPI_TENANT_AUTH=true and GAPI_REQUIRE_AUTH=true are mutually exclusive"
@@ -208,6 +223,9 @@ class Settings:
             metrics_token=metrics_token,
             pause_file=pause_file,
             run_token_cap=run_token_cap,
+            llm_concurrency=llm_concurrency,
+            llm_max_rps=llm_max_rps,
+            llm_max_tpm=llm_max_tpm,
         )
 
 
