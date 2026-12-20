@@ -61,3 +61,16 @@ them at rest is Medo's decision.
   tenant `default`.
 - The effective per-tenant rate limit is per API process, so it is multiplied
   by the number of API processes; the load balancer limit is the global one.
+
+## Running the Postgres tests
+
+Any PostgreSQL 14+ works. Start a server, create an empty database, then point
+`GAPI_TEST_PG_URL` at it and run the suite:
+
+    createdb gapi_test
+    # PowerShell: $env:GAPI_TEST_PG_URL = "postgresql://postgres@127.0.0.1:5432/gapi_test"
+    # bash:       export GAPI_TEST_PG_URL=postgresql://postgres@127.0.0.1:5432/gapi_test
+    pytest -q
+
+Without `GAPI_TEST_PG_URL` the 12 Postgres tests are skipped and everything
+else runs on SQLite / in-memory stores.

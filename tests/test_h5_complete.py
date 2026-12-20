@@ -172,8 +172,7 @@ def test_set_tenant_limits_roundtrip_pg():
     url = os.environ.get("GAPI_TEST_PG_URL")
     if not url:
         pytest.skip("needs GAPI_TEST_PG_URL")
-    from gapi.pg_store import PgStore
-    s = PgStore(url)
+    s = open_store(url)
     try:
         tid = "zz_" + secrets.token_hex(4)
         s.create_tenant(tid, "ZL", "gk_" + secrets.token_hex(8), "s" * 64)
