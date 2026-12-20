@@ -15,6 +15,7 @@ SYNTHETIC test data only (rule 9).
 
 from __future__ import annotations
 
+import base64
 import hmac
 import logging
 
@@ -30,7 +31,7 @@ from ..tenant_auth import verify
 from datetime import datetime, timezone, timedelta
 
 from ..ratelimit import TokenBucket
-from ..tenants import Tenant, content_hash, namespaced
+from ..tenants import Tenant, content_hash, namespaced, split_namespaced
 from .. import wal as _wal
 
 logger = logging.getLogger("gapi.api")
@@ -55,6 +56,22 @@ class SubmissionBatch(BaseModel):
             )
         return v
 
+
+def _encode_cursor(graded_at, submission_id):
+    return base64.urlsafe_b64encode(f"{graded_at}|{submission_id}".encode("utf-8")).decode("ascii")
+
+
+def _decode_cursor(cursor):
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        ga, sid = raw.split("|", 1)
+        if not ga or not sid:
+            raise ValueError("empty cursor part")
+        return (ga, sid)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="malformed cursor")
 
 def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
@@ -298,6 +315,49 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         if status is None:
             raise HTTPException(status_code=404, detail="submission not found")
         return {"submission_id": submission_id, "status": status}
+
+    # H9 ordering invariant: with the single writer (H8 advisory lock), commit
+    # order equals graded_at order, so a client resuming from its cursor never
+    # misses a row. Rows rewritten later (regrade/override) reappear with a newer
+    # graded_at. SQLite graded_at has one-second resolution; the submission_id
+    # tie-break keeps keyset pagination exact.
+    @app.get("/v1/grades")
+    def list_grades(cursor: str | None = None, limit: int = 1000, tenant: Tenant = Depends(_current_tenant)):
+        if not 1 <= limit <= 5000:
+            raise HTTPException(status_code=400, detail="limit must be 1..5000")
+        after = _decode_cursor(cursor) if cursor else None
+        rows = store.grades_page(tenant.tenant_id, after=after, limit=limit + 1)
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        grades = []
+        for graded_at, g in rows:
+            out = g.model_dump(mode="json")
+            out["submission_id"] = split_namespaced(g.submission_id)[1]
+            grades.append(out)
+        if rows:
+            nxt = _encode_cursor(rows[-1][0], rows[-1][1].submission_id)
+        else:
+            nxt = cursor or ""
+        return {"grades": grades, "next": nxt, "has_more": has_more}
+
+    @app.post("/v1/grades/lookup")
+    def lookup_grades(payload: dict, tenant: Tenant = Depends(_current_tenant)):
+        ids = payload.get("submission_ids")
+        if not isinstance(ids, list) or len(ids) > 1000 or not all(isinstance(x, str) for x in ids):
+            raise HTTPException(status_code=400, detail="submission_ids must be a list of up to 1000 strings")
+        stored = [namespaced(tenant.tenant_id, cid) if tenant_auth else cid for cid in ids]
+        result = store.grades_lookup(tenant.tenant_id, stored)
+        grades, pending, unknown = [], [], []
+        for cid, sid in zip(ids, stored):
+            if sid not in result:
+                unknown.append(cid)
+            elif result[sid] is None:
+                pending.append(cid)
+            else:
+                out = result[sid].model_dump(mode="json")
+                out["submission_id"] = cid
+                grades.append(out)
+        return {"grades": grades, "pending": pending, "unknown": unknown}
 
     @app.get("/v1/grades/{submission_id}")
     def grade(submission_id: str, tenant: Tenant = Depends(_current_tenant)) -> dict:

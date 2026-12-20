@@ -97,11 +97,17 @@ def _migration_4_pg(cur) -> None:
     cur.execute("ALTER TABLE submissions ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")
 
 
+def _migration_5_pg(cur) -> None:
+    cur.execute("SELECT to_regclass('public.grades')")
+    if cur.fetchone()[0] is not None:
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_grades_graded_at ON grades(graded_at, submission_id)")
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
     (3, _migration_3_pg),
     (4, _migration_4_pg),
+    (5, _migration_5_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -663,6 +669,50 @@ class PgStore:
         self.conn.commit()
         return bool(ok)
 
+
+    # ---- H9 ----
+    def grades_page(self, tenant_id, *, after=None, limit=1000):
+        sql = ("SELECT g.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+               "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version, g.graded_at "
+               "FROM grades g JOIN submissions s ON g.submission_id = s.submission_id "
+               "WHERE s.tenant_id = %s")
+        params = [tenant_id]
+        if after is not None:
+            sql += " AND (g.graded_at, g.submission_id) > (%s::timestamptz, %s)"
+            params.extend([after[0], after[1]])
+        sql += " ORDER BY g.graded_at ASC, g.submission_id ASC LIMIT %s"
+        params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [(str(r[12]), Grade(submission_id=r[0], item_ids=list(r[1]), score=r[2],
+                                   max_score=r[3], reason=r[4], tier=r[5], status=r[6],
+                                   flags=list(r[7]), model=r[8], provider=r[9],
+                                   prompt_version=r[10], rubric_version=r[11])) for r in rows]
+
+    def grades_lookup(self, tenant_id, submission_ids):
+        ids = list(submission_ids)
+        if not ids:
+            return {}
+        ph = ",".join("%s" for _ in ids)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+                "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+                "FROM submissions s LEFT JOIN grades g ON s.submission_id = g.submission_id "
+                f"WHERE s.tenant_id = %s AND s.submission_id IN ({ph})",
+                [tenant_id] + ids)
+            rows = cur.fetchall()
+        out = {}
+        for r in rows:
+            if r[1] is None:
+                out[r[0]] = None
+            else:
+                out[r[0]] = Grade(submission_id=r[0], item_ids=list(r[1]), score=r[2],
+                                  max_score=r[3], reason=r[4], tier=r[5], status=r[6],
+                                  flags=list(r[7]), model=r[8], provider=r[9],
+                                  prompt_version=r[10], rubric_version=r[11])
+        return out
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

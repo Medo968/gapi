@@ -114,14 +114,23 @@ def _migration_3_sqlite(cur) -> None:
 def _migration_4_sqlite(cur) -> None:
     cols = {r[1] for r in cur.execute("PRAGMA table_info(submissions)").fetchall()}
     if "attempts" not in cols:
-        cur.execute("ALTER TABLE submissions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")# Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
+        cur.execute("ALTER TABLE submissions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+
+
+# Ordered, append-only migrations. Version 1 is the original Phase 2 schema.
 # H4/H5/H8/H9/H10 APPEND new numbered migrations; never edit an applied one.
 # A migration is either a tuple of SQL strings or a callable(cur).
+def _migration_5_sqlite(cur) -> None:
+    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "grades" in tables:
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_grades_graded_at ON grades(graded_at, submission_id)")
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
     (3, _migration_3_sqlite),
     (4, _migration_4_sqlite),
+    (5, _migration_5_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -228,6 +237,8 @@ class InMemorySubmissionStore:
         self._rowid: dict[str, int] = {}
         self._next_id = 1
         self._attempts: dict[str, int] = {}
+        self._graded_at: dict[str, int] = {}
+        self._grade_seq = 0
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
@@ -341,6 +352,8 @@ class InMemorySubmissionStore:
     def save_grade(self, grade: Grade) -> None:
         self._grades[grade.submission_id] = grade
         self._status[grade.submission_id] = grade.status
+        self._graded_at[grade.submission_id] = self._grade_seq
+        self._grade_seq += 1
 
     def get_grade(self, submission_id: str) -> Grade | None:
         return self._grades.get(submission_id)
@@ -436,6 +449,8 @@ class InMemorySubmissionStore:
         for g in grades:
             self._grades[g.submission_id] = g
             self._status[g.submission_id] = g.status
+            self._graded_at[g.submission_id] = self._grade_seq
+            self._grade_seq += 1
 
     def bump_attempts(self, submission_ids):
         out = {}
@@ -451,7 +466,27 @@ class InMemorySubmissionStore:
         return [t.tenant_id for t in self._tenants.values() if t.paused]
 
     def try_acquire_worker_lock(self):
-        return True# ------------------------------------------------------------- sqlite ----
+        return True    # ---- H9 ----
+    def grades_page(self, tenant_id, *, after=None, limit=1000):
+        items = []
+        for sid, g in self._grades.items():
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            items.append((self._graded_at.get(sid, 0), sid, g))
+        items.sort(key=lambda t: (t[0], t[1]))
+        if after is not None:
+            ag, asid = after
+            items = [t for t in items if (t[0], t[1]) > (int(ag), asid)]
+        return [(str(ga), g) for ga, sid, g in items[: int(limit)]]
+
+    def grades_lookup(self, tenant_id, submission_ids):
+        out = {}
+        for sid in submission_ids:
+            if sid in self._submissions and self._tenant.get(sid, "default") == tenant_id:
+                out[sid] = self._grades.get(sid)
+        return out
+
+# ------------------------------------------------------------- sqlite ----
 
 class SqliteStore:
     """sqlite3-backed store. stdlib only; no extra dependencies."""
@@ -828,7 +863,47 @@ class SqliteStore:
         return [r[0] for r in rows]
 
     def try_acquire_worker_lock(self):
-        return True# -------------------------------------------------- factory (P2-17) ------
+        return True    # ---- H9 ----
+    def grades_page(self, tenant_id, *, after=None, limit=1000):
+        sql = ("SELECT g.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+               "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version, g.graded_at "
+               "FROM grades g JOIN submissions s ON g.submission_id = s.submission_id "
+               "WHERE s.tenant_id = ?")
+        params = [tenant_id]
+        if after is not None:
+            sql += " AND (g.graded_at, g.submission_id) > (?, ?)"
+            params.extend([after[0], after[1]])
+        sql += " ORDER BY g.graded_at ASC, g.submission_id ASC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [(r[12], Grade(submission_id=r[0], item_ids=json.loads(r[1]), score=r[2],
+                              max_score=r[3], reason=r[4], tier=r[5], status=r[6],
+                              flags=json.loads(r[7]), model=r[8], provider=r[9],
+                              prompt_version=r[10], rubric_version=r[11])) for r in rows]
+
+    def grades_lookup(self, tenant_id, submission_ids):
+        ids = list(submission_ids)
+        if not ids:
+            return {}
+        ph = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            "SELECT s.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+            "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+            "FROM submissions s LEFT JOIN grades g ON s.submission_id = g.submission_id "
+            f"WHERE s.tenant_id = ? AND s.submission_id IN ({ph})",
+            [tenant_id] + ids).fetchall()
+        out = {}
+        for r in rows:
+            if r[1] is None:
+                out[r[0]] = None
+            else:
+                out[r[0]] = Grade(submission_id=r[0], item_ids=json.loads(r[1]), score=r[2],
+                                  max_score=r[3], reason=r[4], tier=r[5], status=r[6],
+                                  flags=json.loads(r[7]), model=r[8], provider=r[9],
+                                  prompt_version=r[10], rubric_version=r[11])
+        return out
+
+# -------------------------------------------------- factory (P2-17) ------
 
 def open_store(url_or_path: str, *, per_thread: bool = False, connect_fn=None):
     """Open a SubmissionStore from a path or URL.
