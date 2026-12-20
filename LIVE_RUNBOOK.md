@@ -100,6 +100,60 @@ These four facts are the only way to confirm the ModelRun assumptions.
 - Do not change `gapi/pricing.py` without Medo's confirmation of current
   OpenRouter prices.
 
+## Phase 2 live checks (API + worker + webhooks)
+
+Every flag below was checked against `--help` (gapi.api, gapi.worker,
+gapi.webhooks, evals.loadtest, evals.smoke_t7). Re-run `--help` if a flag changed.
+
+### 1. Provider reachable, no spend
+
+    .\.venv\Scripts\python.exe evals\smoke_t7.py --provider openrouter
+
+GET /models only; spends nothing. Confirm the ModelRun slug, pricing, and "1214".
+
+### 2. One paid probe
+
+    .\.venv\Scripts\python.exe evals\smoke_t7.py --provider openrouter --go
+
+Two short calls; small spend. Confirm provider=ModelRun, reasoning tokens 0,
+cached prompt tokens on call 2. STOP on any FAIL.
+
+### 3. Reduced live run through the running system
+
+Use a SMALL synthetic batch (no real student names/IDs). With tenant auth on, sign
+the POST (see gapi/tenant_auth.py). Start the API, post ~5 answers, run the worker
+once, deliver webhooks once, then pull the grades:
+
+    # server 1 (openrouter, tenant auth)
+    $env:GAPI_PROVIDER='openrouter'; $env:GAPI_TENANT_AUTH='true'
+    .\.venv\Scripts\python.exe -m gapi.api --log-level WARNING
+    # server 2 (one grading pass)
+    .\.venv\Scripts\python.exe -m gapi.worker --once --questions samples\question_ar.json
+    # deliver any webhook notifications once
+    .\.venv\Scripts\python.exe -m gapi.webhooks --once
+
+Pull results with GET /v1/grades?cursor=&limit= (H9). Keep the batch tiny; this is
+a plumbing check, NOT accuracy evidence.
+
+### 4. Provider numbers Medo must obtain from ModelRun
+
+Before raising GAPI_LLM_CONCURRENCY above the placeholder 4, or setting the gate:
+- requests per second allowed
+- tokens per minute allowed
+- allowed concurrent requests
+- whether prompt caching applies (and how cached tokens are billed)
+
+Set GAPI_LLM_MAX_RPS / GAPI_LLM_MAX_TPM from those numbers (0 = unlimited). Until
+confirmed, keep GAPI_LLM_CONCURRENCY=4 and the gate at 0.
+
+### 5. Synthetic load test (no spend, plumbing only)
+
+    .\.venv\Scripts\python.exe -m evals.loadtest --students 30 --answers-per-student 10 `
+        --llm-latency-ms 10 --concurrency 4 --crash-at-call 3
+
+Prints "SYNTHETIC: plumbing and relative behaviour only, not production capacity".
+lost must be 0. Capacity numbers are NOT a production claim.
+
 ## Phase 2 - the running system (API + worker)
 
 Server 1 (ingest): `python -m gapi.api` - accepts submissions, writes to WAL + DB, no model calls.
@@ -127,14 +181,16 @@ Analytics: functions in gapi/analytics.py; no CLI yet.
 - GAPI_STORE_PATH (gapi.db), GAPI_WAL_ROOT (unset), GAPI_PROVIDER (mock)
 - GAPI_MODEL (per provider; openrouter default deepseek/deepseek-v4.1-flash-1214)
 - GAPI_PROVIDER_ONLY (modelrun), OPENROUTER_API_KEY (required if openrouter)
-- GAPI_BATCH_SIZE (20..50), GAPI_INTERVAL_S (3600)
+- GAPI_BATCH_SIZE (20..50), GAPI_INTERVAL_S (30; long-running loop, was 3600)
 - GAPI_HOST/GAPI_PORT (127.0.0.1:8000)
 - GAPI_API_TOKEN, GAPI_REQUIRE_AUTH (false)
 
 ### Exit codes
 
 - python -m gapi.api: 0 clean, 2 ConfigError
-- python -m gapi.worker: 0 clean, 2 config or bad --questions, 3 LLMFatalError
+- python -m gapi.worker: 0 clean, 2 config/bad --questions, 3 LLMFatalError, 4 storage,
+  5 budget cap, 6 worker lock (another worker running, or lock lost)
+- python -m gapi.webhooks: 0 clean, 2 ConfigError
 
 ### Tier semantics on a Grade
 
@@ -143,9 +199,9 @@ Analytics: functions in gapi/analytics.py; no CLI yet.
 - tier 2 - LLM graded (flag "retried" on the second attempt)
 - tier 3 - status="review" for any reason
 
-### Not yet wired for two boxes
+### Two-box status
 
-- SQLite is single-machine; PgStore is the next blocker
-- upload_closed_files has no running loop
-- replay_into_store has no startup hook
-- modelrun live smoke not done; MODELRUN prices in pricing.py unverified
+- Postgres (PgStore) is wired; the API uses per-thread connections (H6b).
+- WAL uploader runs as gapi-wal-uploader.timer; replay_into_store runs at API startup.
+- The worker is a long-running loop with a single-worker advisory lock (H8).
+- modelrun live smoke not done; MODELRUN prices in pricing.py unverified.

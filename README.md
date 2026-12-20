@@ -1,7 +1,10 @@
-# GAPI — Phase 1
+# GAPI — National Exam AI Grading System
 
-Offline grading core for the National Exam AI Grading System.
-No API server, queue, Redis, Postgres, Docker, UI or tenancy (those are phases 2–7).
+Grades Arabic and English exam answers with an LLM that returns rubric item IDs
+only; code computes the score and reason. Phase 1 offline grading core plus a
+Phase 2 server layer: FastAPI ingest with HMAC tenant auth, SQLite/Postgres
+stores, a concurrent LLM worker, WAL durability, a bulk-results cursor API, and
+webhook notifications. No Redis, queue engine, Docker or UI.
 
 ## Setup
 
@@ -18,20 +21,26 @@ No API server, queue, Redis, Postgres, Docker, UI or tenancy (those are phases 2
 - The LLM returns rubric item IDs only. Code computes score and reason text.
 - No student names or IDs in any LLM payload. No keys in git.
 - Synthetic data is plumbing evidence only, never accuracy evidence.
-- Dependencies: pydantic, httpx, pytest. Nothing else.
+- Dependencies: pydantic, httpx, pytest, fastapi, uvicorn, psycopg. Nothing else.
 
 ## Status
 
-Phase 1 grading core: T0-T8, C1-C8, F1-F7, G1-G6 done.
-Phase 2 server layer: P2-1..P2-24 done.
-Test suite (offline): 1051 passed, 1 xfailed.
-Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified until a live smoke run confirms it (see `LIVE_RUNBOOK.md`).
-C9 (live smoke) blocked: no key in the repo, spending requires Medo.
+Test suite (offline, no Postgres): 1299 passed, 12 skipped, 1 xfailed.
+Phase 1 grading core (T0-T8, C1-C8, F1-F7, G1-G6) and Phase 2 server layer done.
+Fix Pass 6 (H0-H11) complete:
+- H6b: per-thread Postgres connections for the API (the worker keeps one).
+- H7: concurrent LLM dispatch (ThreadPoolExecutor) + a shared LLMGate rate gate.
+- H8: keyset-paginated worker, batched grade/cache writes, transient retries with
+  attempts_exhausted, pause file, single-worker advisory lock (exit 6), 30s idle
+  loop, long-running systemd service (the hourly oneshot timer was removed).
+- H9: bulk results GET /v1/grades (cursor) + POST /v1/grades/lookup, tenant-scoped.
+- H10: webhook notifications (netguard SSRF guard, outbox, signed delivery, retry/dead).
+- H11: evals/loadtest.py synthetic load test (plumbing only, not capacity).
+Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified
+until a live smoke run confirms it (see LIVE_RUNBOOK.md). Provider limits (RPS/TPM/
+concurrency/prompt caching) are unknown; GAPI_LLM_CONCURRENCY=4 is a placeholder.
 No accuracy claim is possible: the repo ships no real teacher gold set.
-Phase 2 complete: store (SQLite + Postgres), FastAPI ingest, hourly worker,
-WAL durability (FileStorage + uploader), persistent cache, analytics CLI,
-config/auth/observability, request-size limit, PgStore reconnect, systemd units.
-See deploy/README.md for the two-server deployment and LIVE_RUNBOOK.md for Phase 1.
+See deploy/README.md for the two-server deployment and LIVE_RUNBOOK.md for live checks.
 Still open: live smoke test (needs API key); pricing unverified until then.
 
 ## Tenancy (fix pass H4)

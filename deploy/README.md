@@ -38,6 +38,7 @@ cover every API process plus the worker (e.g. 2 API processes -> about
 
     # server 2
     sudo systemctl enable --now gapi-worker.service
+    sudo systemctl enable --now gapi-webhooks.service   # exactly ONE instance
 
 ## Health / metrics
 
@@ -84,3 +85,17 @@ and the same Postgres as the worker. `GAPI_WEBHOOK_INTERVAL_S` (default 15) sets
 delivery loop interval. A webhook only notifies "new grades are available"; the tenant
 pulls them via `GET /v1/grades`. There is a small DNS-rebinding window between the
 netguard URL check and the connection; delivery re-validates right before connecting.
+
+## Files in deploy/
+
+- gapi-api.service            - server 1 ingest API
+- gapi-wal-uploader.service + gapi-wal-uploader.timer - server 1 WAL upload
+- gapi-worker.service         - server 2 long-running grader loop (Type=simple)
+- gapi-webhooks.service       - server 2 webhook delivery loop (run ONE instance)
+- api.env.example / worker.env.example - env templates (copy to /etc/gapi/*.env)
+- gapi-worker.timer was REMOVED in H8 (the hourly oneshot would be killed after 60 min).
+
+Env vars: see .env.example and deploy/*.env.example. New in Fix Pass 6:
+GAPI_LLM_CONCURRENCY / GAPI_LLM_MAX_RPS / GAPI_LLM_MAX_TPM (H7),
+GAPI_WORKER_FETCH / GAPI_FLUSH_EVERY / GAPI_MAX_ATTEMPTS / GAPI_INTERVAL_S=30 (H8),
+GAPI_WEBHOOK_INTERVAL_S (H10).
