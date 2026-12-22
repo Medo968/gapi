@@ -38,7 +38,7 @@ from .llm import (
 from .budget import Budget, BudgetExceeded
 from .llm_gate import LLMGate
 from .observability import configure_logging
-from .pipeline import Pipeline, PipelineConfig
+from .pipeline import Paused, Pipeline, PipelineConfig
 from .rubric import load_question, load_questions
 from .schema import Question
 from .store import SubmissionStore, open_cache, open_store
@@ -62,6 +62,7 @@ class RunStats:
     pending: int = 0
     graded: int = 0
     outage: bool = False
+    paused: bool = False
 
 
 class WorkerLockLost(RuntimeError):
@@ -190,6 +191,7 @@ def run_once(
                     logger.warning("worker: pause file present; no new batches dispatched")
                     pause_logged = True
                 break
+            paused = list(store.paused_tenants()) if hasattr(store, "paused_tenants") else []
             page = store.pending_page(qid, limit=worker_fetch, after_id=after_id,
                                       exclude_tenants=paused)
             if not page:
@@ -210,6 +212,7 @@ def run_once(
                                       concurrency=concurrency,
                                       breaker_fails=breaker_fails),
                 budget=budget,
+                pause_check=(lambda: os.path.exists(pause_file)) if pause_file else None,
             )
             buffer.cache_flush = pipe.flush_cache
             transient: list = []
@@ -230,6 +233,13 @@ def run_once(
                 )
                 return RunStats(questions=n_questions, pending=n_pending,
                                 graded=buffer.total, outage=True)
+            except Paused:
+                _flush_buffer(buffer, store)
+                if not pause_logged:
+                    logger.warning("worker: pause file present; stopping pass")
+                    pause_logged = True
+                return RunStats(questions=n_questions, pending=n_pending,
+                                graded=buffer.total, paused=True)
             finally:
                 _flush_buffer(buffer, store)
 
@@ -311,7 +321,7 @@ def loop(
             k += 1
         else:
             k = 0
-            if stats.graded == 0:
+            if stats.paused or stats.graded == 0:
                 sleep(interval_s)
 
 # ----------------------------------------------------- entry point (P2-14) --

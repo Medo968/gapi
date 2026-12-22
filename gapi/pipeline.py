@@ -38,6 +38,13 @@ from .schema import Grade, Question, Submission
 logger = logging.getLogger("gapi.pipeline")
 
 
+class Paused(Exception):
+    """J5: raised when pause_check() returns True before a batch dispatch.
+    Plain Exception (not LLMError): the worker catches it, saves graded rows,
+    leaves the rest pending, and ends the pass with paused=True."""
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     batch_size: int = 20
@@ -78,6 +85,7 @@ class Pipeline:
         prompt_version: str = PROMPT_VERSION,
         clock: Callable[[], datetime] | None = None,
         budget: "Budget | None" = None,
+        pause_check: Callable[[], bool] | None = None,
     ):
         if not model or not provider:
             raise ValueError("model and provider are required for cache keying")
@@ -90,6 +98,7 @@ class Pipeline:
         self.prompt_version = prompt_version
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.budget = budget
+        self._pause_check = pause_check
 
         self.calls = 0
         self.retry_calls = 0
@@ -265,6 +274,8 @@ class Pipeline:
 
     def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:
         """Serial path (concurrency=1): exactly the old recursive behaviour."""
+        if self._pause_check is not None and self._pause_check():
+            raise Paused("pause requested; stopping dispatch")
         payload = self._prepare_payload(items)
         try:
             reply = self.client.complete(payload)
@@ -298,6 +309,7 @@ class Pipeline:
         outstanding = {i: 1 for i in range(len(chunks))}
         inflight: dict = {}
         fatal: BaseException | None = None
+        paused = False
 
         def enqueue(root: int):
             def _enq(items, attempt):
@@ -308,7 +320,10 @@ class Pipeline:
         pool = ThreadPoolExecutor(max_workers=concurrency)
         try:
             while fatal is None and (queue or inflight):
-                while queue and len(inflight) < concurrency:
+                while not paused and queue and len(inflight) < concurrency:
+                    if self._pause_check is not None and self._pause_check():
+                        paused = True
+                        break
                     root, items, attempt = queue.popleft()
                     try:
                         payload = self._prepare_payload(items)
@@ -346,6 +361,8 @@ class Pipeline:
             pool.shutdown(wait=True, cancel_futures=True)
         if fatal is not None:
             raise fatal
+        if paused:
+            raise Paused("pause requested; stopping dispatch")
 
     # -- public --------------------------------------------------------------
     def grade(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
