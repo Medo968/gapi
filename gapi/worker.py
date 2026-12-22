@@ -256,14 +256,16 @@ def run_once(
                         }))
                 _flush_buffer(buffer, store)
 
-    # Log unknown-question rows once per pass; leave them pending.
-    grouped = store.pending_grouped(limit=worker_fetch)
-    for qid in sorted(grouped):
-        if qid not in questions:
-            logger.warning(
-                "worker: %d pending submission(s) for unknown question_id %r; left pending",
-                len(grouped[qid]), qid,
-            )
+    # J6: only on an idle pass (no work for known questions) check for unknown
+    # question ids via a cheap distinct-id query + per-id COUNT(*), instead of
+    # loading up to worker_fetch full answers.
+    if n_pending == 0 and hasattr(store, "pending_question_ids"):
+        for qid in store.pending_question_ids():
+            if qid not in questions:
+                logger.warning(
+                    "worker: %d pending submission(s) for unknown question_id %r; left pending",
+                    store.count_pending(qid), qid,
+                )
 
     return RunStats(questions=n_questions, pending=n_pending, graded=buffer.total)
 

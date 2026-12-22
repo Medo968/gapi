@@ -142,6 +142,13 @@ def _migration_6_sqlite(cur) -> None:
         "last_error TEXT)"
     )
 
+
+def _migration_7_sqlite(cur) -> None:
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_submissions_pending "
+        "ON submissions (question_id, id) WHERE status = 'pending'"
+    )
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -149,6 +156,7 @@ MIGRATIONS = (
     (4, _migration_4_sqlite),
     (5, _migration_5_sqlite),
     (6, _migration_6_sqlite),
+    (7, _migration_7_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -208,6 +216,8 @@ class SubmissionStore(Protocol):
     def pending(self, question_id: str | None = None, *,
                 limit: int | None = None) -> list[Submission]: ...
     def pending_grouped(self, *, limit: int | None = None) -> dict[str, list[Submission]]: ...
+    def pending_question_ids(self) -> list[str]: ...
+    def count_pending(self, question_id: str) -> int: ...
     def save_grade(self, grade: Grade) -> None: ...
     def get_grade(self, submission_id: str) -> Grade | None: ...
     def get_status(self, submission_id: str) -> str | None: ...
@@ -439,6 +449,15 @@ class InMemorySubmissionStore:
             items.append((rid, sub))
         items.sort(key=lambda t: t[0])
         return items[: int(limit)]
+
+    def pending_question_ids(self):
+        qids = {sub.question_id for sid, sub in self._submissions.items()
+                if self._status.get(sid) == "pending"}
+        return sorted(qids)
+
+    def count_pending(self, question_id):
+        return sum(1 for sid, sub in self._submissions.items()
+                   if self._status.get(sid) == "pending" and sub.question_id == question_id)
 
     def save_grades(self, grades):
         for g in grades:
@@ -840,6 +859,20 @@ class SqliteStore:
         rows = self.conn.execute(sql, params).fetchall()
         return [(r[0], Submission(submission_id=r[1], student_id=r[2],
                                   question_id=r[3], answer=r[4])) for r in rows]
+
+    def pending_question_ids(self):
+        rows = self.conn.execute(
+            "SELECT DISTINCT question_id FROM submissions WHERE status = 'pending' "
+            "ORDER BY question_id"
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def count_pending(self, question_id):
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM submissions WHERE status = 'pending' AND question_id = ?",
+            (question_id,),
+        ).fetchone()
+        return int(row[0])
 
     def save_grades(self, grades):
         grades = list(grades)

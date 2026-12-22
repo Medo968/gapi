@@ -117,6 +117,13 @@ def _migration_6_pg(cur) -> None:
         "last_error TEXT)"
     )
 
+
+def _migration_7_pg(cur) -> None:
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_submissions_pending "
+        "ON submissions (question_id, id) WHERE status = 'pending'"
+    )
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -124,6 +131,7 @@ PG_MIGRATIONS = (
     (4, _migration_4_pg),
     (5, _migration_5_pg),
     (6, _migration_6_pg),
+    (7, _migration_7_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -612,6 +620,24 @@ class PgStore:
             rows = cur.fetchall()
         return [(r[0], Submission(submission_id=r[1], student_id=r[2],
                                   question_id=r[3], answer=r[4])) for r in rows]
+
+    def pending_question_ids(self):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT question_id FROM submissions WHERE status = 'pending' "
+                "ORDER BY question_id"
+            )
+            rows = cur.fetchall()
+        return [r[0] for r in rows]
+
+    def count_pending(self, question_id):
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM submissions WHERE status = 'pending' AND question_id = %s",
+                (question_id,),
+            )
+            row = cur.fetchone()
+        return int(row[0])
 
     def save_grades(self, grades):
         grades = list(grades)
