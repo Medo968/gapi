@@ -12,6 +12,7 @@ import argparse
 import logging
 import sys
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -31,17 +32,19 @@ MAX_ATTEMPTS = 8
 MAX_RESPONSE_BYTES = 1024
 
 
-def deliver_event(store, event, *, client, now):
+def _prepare_event(store, event, *, now):
+    """Calling thread: store reads + netguard + sign. Returns a request dict, or
+    None when an early failure was already recorded (no webhook / bad URL)."""
     tenant = store.get_tenant(event["tenant_id"])
     url = store.get_tenant_webhook(event["tenant_id"]) if tenant is not None else None
     if tenant is None or not url:
         store.webhook_mark_failed(event["id"], event["attempts"], None, "tenant has no webhook", True)
-        return
+        return None
     try:
         check_webhook_url(url)
     except WebhookURLError as exc:
         store.webhook_mark_failed(event["id"], event["attempts"], None, str(exc), True)
-        return
+        return None
     body = event["payload"].encode("utf-8")
     p = urlparse(url)
     ts = str(int(now.timestamp()))
@@ -52,9 +55,13 @@ def deliver_event(store, event, *, client, now):
         "X-Gapi-Timestamp": ts,
         "X-Gapi-Signature": sig,
     }
-    attempts = event["attempts"] + 1
+    return {"url": url, "body": body, "headers": headers}
+
+
+def _http_post(client, req):
+    """Pool thread: ONLY the HTTP call. Returns (ok, err). No store access."""
     try:
-        with client.stream("POST", url, content=body, headers=headers,
+        with client.stream("POST", req["url"], content=req["body"], headers=req["headers"],
                            follow_redirects=False, timeout=10.0) as resp:
             status = resp.status_code
             read = 0
@@ -67,6 +74,12 @@ def deliver_event(store, event, *, client, now):
     except httpx.HTTPError as exc:
         ok = False
         err = type(exc).__name__
+    return ok, err
+
+
+def _finalize_event(store, event, *, now, ok, err):
+    """Calling thread: store writes. Retry delays and dead-after-8 unchanged."""
+    attempts = event["attempts"] + 1
     if ok:
         store.webhook_mark_delivered(event["id"], now.isoformat())
         return
@@ -78,11 +91,57 @@ def deliver_event(store, event, *, client, now):
     store.webhook_mark_failed(event["id"], attempts, next_at, err or "delivery failed", False)
 
 
-def run_once(store, *, client, now):
+def deliver_event(store, event, *, client, now):
+    """Serial delivery: prepare -> HTTP -> finalize (kept for compatibility)."""
+    req = _prepare_event(store, event, now=now)
+    if req is None:
+        return
+    ok, err = _http_post(client, req)
+    _finalize_event(store, event, now=now, ok=ok, err=err)
+
+
+def run_once(store, *, client, now, concurrency=1):
     due = store.webhook_due(now.isoformat())
+    if concurrency <= 1:
+        for event in due:
+            deliver_event(store, event, client=client, now=now)
+        return len(due)
+    # J7: only the HTTP call runs in pool threads; all store reads/writes stay
+    # on the calling thread. At most one in-flight event per tenant.
+    by_tenant = {}
+    order = []
     for event in due:
-        deliver_event(store, event, client=client, now=now)
+        req = _prepare_event(store, event, now=now)
+        if req is None:
+            continue
+        tid = event["tenant_id"]
+        if tid not in by_tenant:
+            by_tenant[tid] = []
+            order.append(tid)
+        by_tenant[tid].append((event, req))
+    inflight = {}
+    busy = set()
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        while True:
+            for tid in order:
+                if len(inflight) >= concurrency:
+                    break
+                if not by_tenant[tid] or tid in busy:
+                    continue
+                event, req = by_tenant[tid].pop(0)
+                busy.add(tid)
+                fut = pool.submit(_http_post, client, req)
+                inflight[fut] = (event, tid)
+            if not inflight:
+                break
+            done, _ = wait(set(inflight), return_when=FIRST_COMPLETED)
+            for fut in done:
+                event, tid = inflight.pop(fut)
+                busy.discard(tid)
+                ok, err = fut.result()
+                _finalize_event(store, event, now=now, ok=ok, err=err)
     return len(due)
+
 
 
 def main(argv=None, env=None):
@@ -101,7 +160,7 @@ def main(argv=None, env=None):
         with httpx.Client() as client:
             while True:
                 now = datetime.now(timezone.utc)
-                run_once(store, client=client, now=now)
+                run_once(store, client=client, now=now, concurrency=settings.webhook_concurrency)
                 if args.once:
                     return 0
                 time.sleep(settings.webhook_interval_s)
