@@ -67,6 +67,13 @@ class LLMFatalError(LLMError):
     pass
 
 
+class ProviderUnavailable(Exception):
+    """J4: raised when the consecutive-failure breaker trips in a Pipeline
+    grade() call. NOT an LLMError: the worker catches it in run_once, leaves
+    rows pending, and backs off exponentially. It never exits the worker."""
+    pass
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     def complete(self, prompt: str) -> LLMReply:

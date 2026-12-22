@@ -33,6 +33,7 @@ from .llm import (
     MockClient,
     OllamaClient,
     OpenRouterClient,
+    ProviderUnavailable,
 )
 from .budget import Budget, BudgetExceeded
 from .llm_gate import LLMGate
@@ -60,6 +61,7 @@ class RunStats:
     questions: int = 0
     pending: int = 0
     graded: int = 0
+    outage: bool = False
 
 
 class WorkerLockLost(RuntimeError):
@@ -151,6 +153,7 @@ def run_once(
     max_attempts: int = 3,
     pause_file: str | None = None,
     budget: Budget | None = None,
+    breaker_fails: int = 0,
 ) -> RunStats:
     """H8: grade pending submissions in keyset pages with batched writes.
 
@@ -204,7 +207,8 @@ def run_once(
                 cache=active_cache,
                 config=PipelineConfig(batch_size=batch_size,
                                       max_answer_chars=max_answer_chars,
-                                      concurrency=concurrency),
+                                      concurrency=concurrency,
+                                      breaker_fails=breaker_fails),
                 budget=budget,
             )
             buffer.cache_flush = pipe.flush_cache
@@ -218,6 +222,14 @@ def run_once(
 
             try:
                 pipe.grade(subs, on_grade=on_grade)
+            except ProviderUnavailable as exc:
+                _flush_buffer(buffer, store)
+                logger.warning(
+                    "worker: provider outage (%s); %d row(s) left pending, stopping pass",
+                    exc, len(subs),
+                )
+                return RunStats(questions=n_questions, pending=n_pending,
+                                graded=buffer.total, outage=True)
             finally:
                 _flush_buffer(buffer, store)
 
@@ -264,12 +276,15 @@ def loop(
     iterations: int | None = None,
     pause_file: str | None = None,
     budget: Budget | None = None,
+    breaker_fails: int = 0,
+    outage_backoff_max_s: float = 900.0,
 ) -> None:
     """H8: after a pass that did work, run another immediately; only when a
     pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
     Exceptions (LLMFatalError / BudgetExceeded / WorkerLockLost) propagate.
     """
     done = 0
+    k = 0
     active_cache = cache if cache is not None else open_cache(store)
     while True:
         stats = run_once(
@@ -280,6 +295,7 @@ def loop(
             flush_every=flush_every, max_attempts=max_attempts,
             pause_file=pause_file,
             budget=budget,
+            breaker_fails=breaker_fails,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -288,8 +304,15 @@ def loop(
         done += 1
         if iterations is not None and done >= iterations:
             return
-        if stats.graded == 0:
-            sleep(interval_s)
+        if stats.outage:
+            delay = min(interval_s * (2 ** k), outage_backoff_max_s)
+            logger.warning("worker: outage backoff %.1fs (k=%d)", delay, k)
+            sleep(delay)
+            k += 1
+        else:
+            k = 0
+            if stats.graded == 0:
+                sleep(interval_s)
 
 # ----------------------------------------------------- entry point (P2-14) --
 
@@ -368,6 +391,8 @@ def main(argv=None, env=None) -> int:
             max_attempts=settings.max_attempts, pause_file=settings.pause_file,
             iterations=1 if args.once else None,
             budget=budget,
+            breaker_fails=settings.breaker_fails,
+            outage_backoff_max_s=settings.outage_backoff_max_s,
         )
     except WorkerLockLost as exc:
         print(f"LOCK: {exc}", file=sys.stderr)

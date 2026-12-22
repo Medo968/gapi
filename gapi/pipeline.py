@@ -27,7 +27,7 @@ from typing import Callable, Sequence
 from .budget import BudgetExceeded
 from .cache import CacheStore, InMemoryCache, restamp
 from .hashing import question_cache_key
-from .llm import LLMClient, LLMError, LLMFatalError, LLMReply
+from .llm import LLMClient, LLMError, LLMFatalError, LLMReply, ProviderUnavailable
 from .normalize import normalize
 from .parser import parse_reply
 from .prompts import PROMPT_VERSION, build_payload
@@ -45,8 +45,11 @@ class PipelineConfig:
     allow_small: bool = False
     max_answer_chars: int | None = None
     concurrency: int = 1
+    breaker_fails: int = 0
 
     def __post_init__(self):
+        if not 0 <= self.breaker_fails <= 1000:
+            raise ValueError("breaker_fails must be between 0 and 1000")
         if not 1 <= self.concurrency <= 64:
             raise ValueError("concurrency must be between 1 and 64")
         if self.allow_small:
@@ -97,6 +100,8 @@ class Pipeline:
         self._override_log: list[dict] = []
         self._unique_keys = 0
         self._cache_buf: list = []
+        self._consecutive_failures = 0
+        self._had_success_in_grade = False
 
     # -- helpers -------------------------------------------------------------
     def _key(self, hash_form: str) -> str:
@@ -189,6 +194,13 @@ class Pipeline:
                 "flags": list(grade.flags) + ["rejected_by_provider"],
             })
             return
+        self._consecutive_failures += 1
+        if (self.config.breaker_fails > 0
+                and self._consecutive_failures >= self.config.breaker_fails
+                and not self._had_success_in_grade):
+            raise ProviderUnavailable(
+                f"breaker tripped after {self._consecutive_failures} consecutive failures"
+            )
         logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
         if attempt == 1:
             self.retry_calls += 1
@@ -204,6 +216,8 @@ class Pipeline:
     def _process_reply(self, items, results, attempt, reply, enqueue) -> None:
         """All parsing, grading and caching happen here, in the calling thread."""
         self.calls += 1
+        self._consecutive_failures = 0
+        self._had_success_in_grade = True
         if reply.truncated:
             if attempt == 1:
                 self.retry_calls += 1
@@ -343,6 +357,8 @@ class Pipeline:
     def _grade_inner(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
         if not submissions:
             return []
+        self._consecutive_failures = 0
+        self._had_success_in_grade = False
 
         seen_ids: set[str] = set()
         entries: list[tuple[Submission, str, str, str]] = []

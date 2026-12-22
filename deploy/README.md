@@ -108,3 +108,30 @@ every pass shares it. At the cap the worker exits 5 and systemd does NOT restart
 it (`RestartPreventExitStatus` already lists 5): the operator raises the cap and
 restarts the service. In-flight calls may overshoot the cap by up to
 `GAPI_LLM_CONCURRENCY` batches.
+
+## Provider outages (J4)
+
+The worker has a consecutive-failure breaker (`GAPI_BREAKER_FAILS`, default 5,
+0 = off). It counts consecutive failed LLM calls (5xx / transport errors after
+the client's own retries; 400/413/422 content rejections and dirty/truncated
+replies do not count) since the last successful call. When the count reaches the
+threshold and no call has succeeded yet in the current `grade()` call, the
+Pipeline raises `ProviderUnavailable` and stops dispatching. In-flight calls
+finish; their results are handled normally; no new calls start.
+
+`run_once` catches `ProviderUnavailable`, flushes any already-handled grades,
+logs one warning with the number of rows left, and returns `RunStats(outage=True)`.
+It does NOT bump attempts for that page: the rows stay `pending` and are retried
+on a later pass. The whole pass stops (it does not try the next question).
+
+`loop` backs off on outage passes: it sleeps
+`min(interval_s * 2**k, GAPI_OUTAGE_BACKOFF_MAX_S)` where `k` counts consecutive
+outage passes and resets to 0 after any pass without an outage. A normal idle
+pass still sleeps `interval_s`. An outage never exits the worker.
+
+Read the log line `worker: provider outage (...); N row(s) left pending, stopping
+pass` as "the provider is unreachable; these N students are waiting, not marked
+review." `attempts_exhausted` now means the row itself failed repeatedly while
+the provider was up (row-specific), not that the provider was down.
+
+The CLI and `run_eval.py` keep the breaker off (`breaker_fails=0`).

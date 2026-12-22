@@ -71,6 +71,8 @@ class Settings:
     flush_every: int = 500
     max_attempts: int = 3
     webhook_interval_s: float = 15.0
+    breaker_fails: int = 5
+    outage_backoff_max_s: int = 900
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -210,6 +212,13 @@ class Settings:
         if webhook_interval_s <= 0:
             raise ConfigError(f"webhook_interval_s must be > 0, got {webhook_interval_s}")
 
+        breaker_fails = _int_env(env, "GAPI_BREAKER_FAILS", 5)
+        if not 0 <= breaker_fails <= 1000:
+            raise ConfigError(f"breaker_fails must be 0..1000, got {breaker_fails}")
+        outage_backoff_max_s = _int_env(env, "GAPI_OUTAGE_BACKOFF_MAX_S", 900)
+        if not 1 <= outage_backoff_max_s <= 86400:
+            raise ConfigError(f"outage_backoff_max_s must be 1..86400, got {outage_backoff_max_s}")
+
         if tenant_auth and require_auth:
             raise ConfigError(
                 "GAPI_TENANT_AUTH=true and GAPI_REQUIRE_AUTH=true are mutually exclusive"
@@ -247,6 +256,8 @@ class Settings:
             flush_every=flush_every,
             max_attempts=max_attempts,
             webhook_interval_s=webhook_interval_s,
+            breaker_fails=breaker_fails,
+            outage_backoff_max_s=outage_backoff_max_s,
         )
 
 
