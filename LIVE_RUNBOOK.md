@@ -146,7 +146,41 @@ Before raising GAPI_LLM_CONCURRENCY above the placeholder 4, or setting the gate
 Set GAPI_LLM_MAX_RPS / GAPI_LLM_MAX_TPM from those numbers (0 = unlimited). Until
 confirmed, keep GAPI_LLM_CONCURRENCY=4 and the gate at 0.
 
-### 5. Synthetic load test (no spend, plumbing only)
+### 5. Outage drill (J4, no spend)
+
+Simulate a provider outage to verify the breaker and backoff. Point the worker at a
+closed local port with `GAPI_PROVIDER=ollama` and `GAPI_OLLAMA_URL=http://127.0.0.1:9999`
+(a port where nothing is listening). Enqueue a few synthetic answers (no real student
+names/IDs, rule 8), then run the worker once:
+
+    $env:GAPI_PROVIDER='ollama'; $env:GAPI_OLLAMA_URL='http://127.0.0.1:9999'
+    $env:GAPI_BREAKER_FAILS='5'; $env:GAPI_OUTAGE_BACKOFF_MAX_S='60'
+    .\.venv\Scripts\python.exe -m gapi.worker --once --questions samples\question_ar.json
+
+Expected: the worker logs `worker: provider outage (...)` and returns with all rows still
+`pending`. Check `store.pending()` to confirm nothing was saved as `review`. The rows will
+be retried on the next pass when the provider recovers.
+
+Alternatively, use `MockClient` with a responder that raises `LLMError(status=503)` for
+the first N calls, then succeeds. This is synthetic and spends nothing.
+
+### 6. Pause drill (J5, no spend)
+
+Verify that the pause file stops dispatch mid-page. With the worker running (mock provider,
+no key, no spend), create the pause file while it's grading:
+
+    $env:GAPI_PROVIDER='mock'; $env:GAPI_PAUSE_FILE='D:\GAPISP\pause.flag'
+    .\.venv\Scripts\python.exe -m gapi.worker --questions samples\question_ar.json
+    # in another terminal:
+    echo pause > D:\GAPISP\pause.flag
+    # wait a few seconds, then:
+    Remove-Item D:\GAPISP\pause.flag
+
+Expected: the worker logs `worker: pause file present; stopping pass` and sleeps
+`interval_s`. When you remove the file, it resumes on the next pass. Rows graded before
+the pause are saved; rows after the pause stay `pending`.
+
+### 7. Synthetic load test (no spend, plumbing only)
 
     .\.venv\Scripts\python.exe -m evals.loadtest --students 30 --answers-per-student 10 `
         --llm-latency-ms 10 --concurrency 4 --crash-at-call 3

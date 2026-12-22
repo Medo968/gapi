@@ -98,7 +98,10 @@ netguard URL check and the connection; delivery re-validates right before connec
 Env vars: see .env.example and deploy/*.env.example. New in Fix Pass 6:
 GAPI_LLM_CONCURRENCY / GAPI_LLM_MAX_RPS / GAPI_LLM_MAX_TPM (H7),
 GAPI_WORKER_FETCH / GAPI_FLUSH_EVERY / GAPI_MAX_ATTEMPTS / GAPI_INTERVAL_S=30 (H8),
-GAPI_WEBHOOK_INTERVAL_S (H10).
+GAPI_WEBHOOK_INTERVAL_S (H10). New in Fix Pass 7:
+GAPI_RUN_TOKEN_CAP (J2, worker exit 5 at cap),
+GAPI_BREAKER_FAILS / GAPI_OUTAGE_BACKOFF_MAX_S (J4, provider outage breaker),
+GAPI_WEBHOOK_CONCURRENCY (J7, webhook delivery threads).
 
 ## Run token cap (J2)
 
@@ -135,3 +138,31 @@ review." `attempts_exhausted` now means the row itself failed repeatedly while
 the provider was up (row-specific), not that the provider was down.
 
 The CLI and `run_eval.py` keep the breaker off (`breaker_fails=0`).
+
+## Pause freshness (J5)
+
+The worker re-reads `store.paused_tenants()` at the start of every page (not once per
+pass), so pausing a tenant mid-pass takes effect at the next page boundary. The pause
+file (`GAPI_PAUSE_FILE`) is checked between pages (existing H8 behavior) and before
+every batch dispatch (J5): when the file appears, the Pipeline raises `Paused`, the worker
+flushes the buffer, logs once, and returns `RunStats(paused=True)`. The loop then sleeps
+`interval_s` and re-checks on the next pass. The pause file stops NEW dispatch; in-flight
+calls finish and their results are saved normally.
+
+## Pending query performance (J6)
+
+Migration 7 adds a partial index `idx_submissions_pending ON submissions (question_id, id)
+WHERE status = 'pending'` to both SQLite and Postgres (old indexes kept). The worker uses
+`pending_question_ids()` (sorted distinct qids) and `count_pending(question_id)` (cheap
+COUNT) to check for unknown question ids only on idle passes (no work for known questions),
+instead of loading up to `worker_fetch` full answers every pass. This keeps the unknown-
+question check O(1) during spikes.
+
+## Webhook concurrency (J7)
+
+The webhook delivery loop (`gapi-webhooks.service`) now uses a `ThreadPoolExecutor`
+(`GAPI_WEBHOOK_CONCURRENCY`, default 4, valid 1..32). Only the HTTP call runs in a pool
+thread; all store reads/writes (fetch due events, mark delivered, bump attempts, set dead,
+netguard re-validation) stay on the calling thread, same rule as H7. At most one in-flight
+event per tenant (schedule by tenant, skip if busy). Retry delays and the dead-after-8 rule
+are unchanged. Serial delivery (concurrency=1) is still supported for debugging.

@@ -25,17 +25,26 @@ webhook notifications. No Redis, queue engine, Docker or UI.
 
 ## Status
 
-Test suite (offline, no Postgres): 1299 passed, 12 skipped, 1 xfailed.
+Test suite (offline, no Postgres): 1305 passed, 13 skipped, 1 xfailed.
 Phase 1 grading core (T0-T8, C1-C8, F1-F7, G1-G6) and Phase 2 server layer done.
-Fix Pass 6 (H0-H11) complete:
-- H6b: per-thread Postgres connections for the API (the worker keeps one).
-- H7: concurrent LLM dispatch (ThreadPoolExecutor) + a shared LLMGate rate gate.
-- H8: keyset-paginated worker, batched grade/cache writes, transient retries with
-  attempts_exhausted, pause file, single-worker advisory lock (exit 6), 30s idle
-  loop, long-running systemd service (the hourly oneshot timer was removed).
-- H9: bulk results GET /v1/grades (cursor) + POST /v1/grades/lookup, tenant-scoped.
-- H10: webhook notifications (netguard SSRF guard, outbox, signed delivery, retry/dead).
-- H11: evals/loadtest.py synthetic load test (plumbing only, not capacity).
+Fix Pass 6 (H0-H11) complete. Fix Pass 7 (J0-J8) complete:
+- J0: Postgres tests runnable (open_store dispatches correctly).
+- J1: merge damage removed (double token accounting, stray enqueue_batch, duplicate
+  Budget import), SubmissionStore.ping restored, stale hourly/pinned-together text.
+- J2: GAPI_RUN_TOKEN_CAP wired (one Budget per worker process, exit 5 at cap).
+- J3: tenant verify() via run_in_threadpool (no DB on the event loop), global pause
+  blocks POST /v1/submissions + PUT/PATCH/DELETE only, reads stay up.
+- J4: provider outage handling (ProviderUnavailable after breaker_fails consecutive
+  failures, rows stay pending, exponential backoff, GAPI_BREAKER_FAILS/
+  GAPI_OUTAGE_BACKOFF_MAX_S settings).
+- J5: pause freshness (Pipeline pause_check raises Paused before each batch, worker
+  re-reads paused_tenants per page, RunStats.paused, loop sleeps interval_s on pause).
+- J6: pending query partial index (migration 7 idx_submissions_pending on both backends,
+  old indexes kept), pending_question_ids + count_pending on all stores + protocol,
+  idle-only unknown-question check via cheap COUNT.
+- J7: webhook delivery via ThreadPoolExecutor (GAPI_WEBHOOK_CONCURRENCY, only HTTP in
+  pool threads, store on calling thread, one in-flight per tenant, retry/dead unchanged).
+- J8: docs/runbook/env finalization (this commit).
 Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified
 until a live smoke run confirms it (see LIVE_RUNBOOK.md). Provider limits (RPS/TPM/
 concurrency/prompt caching) are unknown; GAPI_LLM_CONCURRENCY=4 is a placeholder.
