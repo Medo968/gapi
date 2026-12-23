@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hmac
 import logging
+import math
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
