@@ -53,6 +53,7 @@ def build_app(settings: Settings) -> FastAPI:
         tenant_auth=settings.tenant_auth,
         auth_skew_s=settings.auth_skew_s,
         metrics_token=settings.metrics_token,
+        pause_file=settings.pause_file,
     )
     app.state.store = store
     app.state.metrics = metrics
