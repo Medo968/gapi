@@ -53,14 +53,17 @@ def _fsync_dir(dir_path: Path) -> None:
 
 
 def _format_wal_line(item: dict) -> str:
-    return json.dumps({
+    row = {
         "submission_id": item["submission_id"],
         "student_id": item["student_id"],
         "question_id": item["question_id"],
         "answer": item["answer"],
         "tenant_id": item.get("tenant_id", "default"),
         "content_hash": item.get("content_hash"),
-    }, ensure_ascii=False) + "\n"
+    }
+    if item.get("day") is not None:
+        row["day"] = item["day"]
+    return json.dumps(row, ensure_ascii=False) + "\n"
 
 
 def append_submissions(root, items, *, hour_bucket: str | None = None) -> Path:
@@ -88,7 +91,8 @@ def append_submissions(root, items, *, hour_bucket: str | None = None) -> Path:
 
 
 def append_submission(root, submission, *, hour_bucket: str | None = None,
-                      tenant_id: str = "default", content_hash: str | None = None) -> Path:
+                      tenant_id: str = "default", content_hash: str | None = None,
+                      day: str | None = None) -> Path:
     """Append one submission to the WAL file for the given hour bucket.
 
     Creates the directory if needed. fsync after every write so a crash does
@@ -102,6 +106,8 @@ def append_submission(root, submission, *, hour_bucket: str | None = None,
         "tenant_id": tenant_id,
         "content_hash": content_hash,
     }
+    if day is not None:
+        item["day"] = day
     return append_submissions(root, [item], hour_bucket=hour_bucket)
 
 
@@ -130,8 +136,32 @@ def list_pending_wal_files(root) -> list[Path]:
 def replay_into_store(root, store) -> int:
     """Push every unuploaded WAL file back into the store. Returns the count
     of newly accepted submissions. New WAL lines carry tenant_id/content_hash
-    and use enqueue_checked; old lines without them fall back to enqueue."""
+    (and day for tenant auth) and use enqueue_many_checked with tenant limits
+    in file order; old lines without tenant_id fall back to enqueue."""
     n = 0
+    has_many = hasattr(store, "enqueue_many_checked")
+    has_get_tenant = hasattr(store, "get_tenant")
+    tenant_limits: dict[str, tuple[int | None, int | None]] = {}
+
+    def _limits_for(tid: str) -> tuple[int | None, int | None]:
+        if tid not in tenant_limits:
+            tenant = store.get_tenant(tid) if has_get_tenant else None
+            if tenant is not None:
+                tenant_limits[tid] = (tenant.daily_answer_limit, tenant.daily_char_limit)
+            else:
+                tenant_limits[tid] = (None, None)
+        return tenant_limits[tid]
+
+    batch: list[tuple] = []
+
+    def _flush_batch() -> None:
+        nonlocal n, batch
+        if not batch:
+            return
+        statuses = store.enqueue_many_checked(batch)
+        n += sum(1 for s in statuses if s == "accepted")
+        batch = []
+
     for path in list_pending_wal_files(root):
         for line in Path(path).read_text("utf-8").splitlines():
             if not line.strip():
@@ -143,14 +173,30 @@ def replay_into_store(root, store) -> int:
                 question_id=row["question_id"],
                 answer=row["answer"],
             )
-            if "tenant_id" in row and hasattr(store, "enqueue_checked"):
+            if "tenant_id" in row and has_many:
+                tid = row["tenant_id"]
+                max_answers, max_chars = _limits_for(tid)
+                batch.append((
+                    sub,
+                    tid,
+                    row.get("content_hash"),
+                    row.get("day"),
+                    len(sub.answer),
+                    max_answers,
+                    max_chars,
+                ))
+            elif "tenant_id" in row and hasattr(store, "enqueue_checked"):
+                _flush_batch()
                 status = store.enqueue_checked(
                     sub, tenant_id=row["tenant_id"], content_hash=row.get("content_hash")
                 )
                 if status == "accepted":
                     n += 1
-            elif store.enqueue(sub):
-                n += 1
+            else:
+                _flush_batch()
+                if store.enqueue(sub):
+                    n += 1
+    _flush_batch()
     return n
 
 

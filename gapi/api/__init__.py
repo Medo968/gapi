@@ -262,6 +262,7 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                     "submission_id": sid, "student_id": sub.student_id,
                     "question_id": sub.question_id, "answer": sub.answer,
                     "tenant_id": tid, "content_hash": ch,
+                    **({"day": day} if tenant_auth else {}),
                 })
             _wal.append_submissions(wal_root, wal_items)
         # H6a: batch store (one transaction); 503 on failure
