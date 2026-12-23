@@ -22,7 +22,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from .budget import BudgetExceeded
 from .cache import CacheStore, InMemoryCache, restamp
@@ -53,6 +53,7 @@ class PipelineConfig:
     max_answer_chars: int | None = None
     concurrency: int = 1
     breaker_fails: int = 0
+    pass_state: Any = None
 
     def __post_init__(self):
         if not 0 <= self.breaker_fails <= 1000:
@@ -109,6 +110,13 @@ class Pipeline:
         self._override_log: list[dict] = []
         self._unique_keys = 0
         self._cache_buf: list = []
+        self.pass_state = self.config.pass_state
+        if self.pass_state is None:
+            class _Dummy:
+                consecutive_failures = 0
+                had_success = False
+            self.pass_state = _Dummy()
+        
         self._consecutive_failures = 0
         self._had_success_in_grade = False
 
@@ -203,9 +211,10 @@ class Pipeline:
                 "flags": list(grade.flags) + ["rejected_by_provider"],
             })
             return
-        self._consecutive_failures += 1
+        self.pass_state.consecutive_failures += 1
+        self._consecutive_failures = self.pass_state.consecutive_failures
         if (self.config.breaker_fails > 0
-                and self._consecutive_failures >= self.config.breaker_fails
+                and self.pass_state.consecutive_failures >= self.config.breaker_fails
                 and not self._had_success_in_grade):
             raise ProviderUnavailable(
                 f"breaker tripped after {self._consecutive_failures} consecutive failures"
@@ -225,7 +234,9 @@ class Pipeline:
     def _process_reply(self, items, results, attempt, reply, enqueue) -> None:
         """All parsing, grading and caching happen here, in the calling thread."""
         self.calls += 1
+        self.pass_state.consecutive_failures = 0
         self._consecutive_failures = 0
+        self.pass_state.had_success = True
         self._had_success_in_grade = True
         if reply.truncated:
             if attempt == 1:
@@ -358,7 +369,22 @@ class Pipeline:
                     if fatal is not None:
                         break
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+            # K2: finish in-flight calls and keep their successful results before raising
+            for fut in list(inflight.keys()):
+                root, items, attempt = inflight.pop(fut)
+                try:
+                    exc = fut.exception()
+                    if exc is None:
+                        reply = fut.result()
+                        self._record_usage(reply)
+                        self._process_reply(items, results, attempt, reply, enqueue(root))
+                except Exception:
+                    pass
+                outstanding[root] -= 1
+                if outstanding[root] == 0:
+                    for key, _, _ in chunks[root]:
+                        emit_for_key(key)
+            pool.shutdown(wait=True, cancel_futures=False)
         if fatal is not None:
             raise fatal
         if paused:
@@ -374,6 +400,13 @@ class Pipeline:
     def _grade_inner(self, submissions: Sequence[Submission], on_grade: Callable[[Grade], None] | None = None) -> list[Grade]:
         if not submissions:
             return []
+        self.pass_state = self.config.pass_state
+        if self.pass_state is None:
+            class _Dummy:
+                consecutive_failures = 0
+                had_success = False
+            self.pass_state = _Dummy()
+        
         self._consecutive_failures = 0
         self._had_success_in_grade = False
 
@@ -418,10 +451,21 @@ class Pipeline:
                 continue
             cached = self.cache.get(key, hash_form)
             if cached is not None:
-                results[key] = cached.model_copy(
-                    update={"tier": 0, "flags": list(cached.flags) + ["cache_hit"]}
+                status, route_flags = route(
+                    self.question, grader, cached.score,
+                    low_confidence="low_confidence" in cached.flags,
+                    validation_failed="validation_failed" in cached.flags,
+                    config=self.config.routing,
                 )
-                if results[key].status == "review":
+                routing_flags_set = {"injection", "forged_reply", "near_pass_mark", "unusual_length", "low_confidence", "validation_failed"}
+                base_flags = [f for f in cached.flags if f not in routing_flags_set]
+                new_flags = base_flags + list(route_flags)
+                if "cache_hit" not in new_flags:
+                    new_flags.append("cache_hit")
+                results[key] = cached.model_copy(
+                    update={"status": status, "flags": new_flags, "tier": 0}
+                )
+                if status == "review":
                     results[key] = results[key].model_copy(update={"tier": 3})
                 emit_for_key(key)
                 continue

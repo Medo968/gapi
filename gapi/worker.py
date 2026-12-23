@@ -155,6 +155,7 @@ def run_once(
     pause_file: str | None = None,
     budget: Budget | None = None,
     breaker_fails: int = 0,
+    injection_words: tuple[str, ...] = (),
 ) -> RunStats:
     """H8: grade pending submissions in keyset pages with batched writes.
 
@@ -177,6 +178,14 @@ def run_once(
     buffer = GradeBuffer(store, flush_every)
     buffer.on_flush = lambda tids: _emit_webhook_events(store, tids, paused)
     pause_logged = False
+
+    class PassState:
+        def __init__(self):
+            self.had_success = False
+            self.consecutive_failures = 0
+
+    pass_state = PassState()
+    all_transient: list = []
 
     n_questions = 0
     n_pending = 0
@@ -203,6 +212,7 @@ def run_once(
             subs = [sub for _, sub in page]
             n_pending += len(subs)
 
+            from .router import routing_config_from_question
             pipe = Pipeline(
                 question, client,
                 model=model, provider=provider,
@@ -210,7 +220,9 @@ def run_once(
                 config=PipelineConfig(batch_size=batch_size,
                                       max_answer_chars=max_answer_chars,
                                       concurrency=concurrency,
-                                      breaker_fails=breaker_fails),
+                                      breaker_fails=breaker_fails,
+                                      pass_state=pass_state,
+                                      routing=routing_config_from_question(question, injection_words=injection_words)),
                 budget=budget,
                 pause_check=(lambda: os.path.exists(pause_file)) if pause_file else None,
             )
@@ -231,6 +243,18 @@ def run_once(
                     "worker: provider outage (%s); %d row(s) left pending, stopping pass",
                     exc, len(subs),
                 )
+                if pass_state.had_success and all_transient:
+                    ids = [g.submission_id for g in all_transient]
+                    counts = store.bump_attempts(ids)
+                    for g in all_transient:
+                        n = counts.get(g.submission_id)
+                        if n is None:
+                            n = store.get_attempts(g.submission_id)
+                        if n >= max_attempts:
+                            buffer.add(g.model_copy(update={
+                                "flags": list(g.flags) + ["attempts_exhausted"],
+                            }))
+                    _flush_buffer(buffer, store)
                 return RunStats(questions=n_questions, pending=n_pending,
                                 graded=buffer.total, outage=True)
             except Paused:
@@ -244,17 +268,25 @@ def run_once(
                 _flush_buffer(buffer, store)
 
             if transient:
-                ids = [g.submission_id for g in transient]
-                counts = store.bump_attempts(ids)
-                for g in transient:
-                    n = counts.get(g.submission_id)
-                    if n is None:
-                        n = store.get_attempts(g.submission_id)
-                    if n >= max_attempts:
-                        buffer.add(g.model_copy(update={
-                            "flags": list(g.flags) + ["attempts_exhausted"],
-                        }))
-                _flush_buffer(buffer, store)
+                all_transient.extend(transient)
+
+    if all_transient:
+        if pass_state.had_success:
+            ids = [g.submission_id for g in all_transient]
+            counts = store.bump_attempts(ids)
+            for g in all_transient:
+                n = counts.get(g.submission_id)
+                if n is None:
+                    n = store.get_attempts(g.submission_id)
+                if n >= max_attempts:
+                    buffer.add(g.model_copy(update={
+                        "flags": list(g.flags) + ["attempts_exhausted"],
+                    }))
+            _flush_buffer(buffer, store)
+        else:
+            logger.warning("worker: %d transient grades with no success; treating as outage", len(all_transient))
+            return RunStats(questions=n_questions, pending=n_pending,
+                            graded=buffer.total, outage=True)
 
     # J6: only on an idle pass (no work for known questions) check for unknown
     # question ids via a cheap distinct-id query + per-id COUNT(*), instead of
@@ -290,6 +322,7 @@ def loop(
     budget: Budget | None = None,
     breaker_fails: int = 0,
     outage_backoff_max_s: float = 900.0,
+    injection_words: tuple[str, ...] = (),
 ) -> None:
     """H8: after a pass that did work, run another immediately; only when a
     pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
@@ -308,6 +341,7 @@ def loop(
             pause_file=pause_file,
             budget=budget,
             breaker_fails=breaker_fails,
+            injection_words=injection_words,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -380,6 +414,20 @@ def main(argv=None, env=None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    try:
+        from .router import load_injection_words
+        try:
+            injection_words = load_injection_words()
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: cannot load injection words: {exc}", file=sys.stderr)
+            return 2
+        if not injection_words:
+            print("ERROR: injection words list is empty", file=sys.stderr)
+            return 2
+    except Exception as exc:
+        print(f"ERROR: cannot load injection words: {exc}", file=sys.stderr)
+        return 2
+
     gate = LLMGate(max_rps=settings.llm_max_rps, max_tpm=settings.llm_max_tpm)
     client = build_client(settings, gate=gate)
     budget = Budget(settings.run_token_cap)
@@ -405,6 +453,7 @@ def main(argv=None, env=None) -> int:
             budget=budget,
             breaker_fails=settings.breaker_fails,
             outage_backoff_max_s=settings.outage_backoff_max_s,
+            injection_words=injection_words,
         )
     except WorkerLockLost as exc:
         print(f"LOCK: {exc}", file=sys.stderr)

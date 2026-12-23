@@ -149,12 +149,9 @@ def test_row_specific_failure_no_breaker(tmp_path, make_question):
 
 
 def test_audit_reproduction_5_rows_4_passes(tmp_path, make_question):
-    """5 rows = one batch = 2 calls/pass (attempt + retry). breaker_fails=2 is
-    matched to that page size so the always-503 outage trips on the retry and
-    every row stays pending across passes instead of marching to review.
-    DEVIATION (planner): with the default breaker_fails=5 a single 5-row batch
-    makes only 2 calls/pass and cannot trip within a pass; keeping such a tiny
-    page pending at the default threshold would need a cross-pass counter."""
+    """5 rows = one batch = 2 calls/pass. With the K2 fix the pass-level
+    counter tracks had_success=False and correctly treats the pass as an
+    outage even when breaker_fails=5, leaving rows pending across passes."""
     q = make_question("text", question_id="Q1")
     store = _setup_store(tmp_path, n=5)
     client = _Always503Client()
@@ -163,7 +160,7 @@ def test_audit_reproduction_5_rows_4_passes(tmp_path, make_question):
         model="mock", provider="mock",
         batch_size=20, concurrency=1,
         interval_s=30.0, outage_backoff_max_s=900.0,
-        breaker_fails=2, sleep=lambda s: None, iterations=4,
+        breaker_fails=5, sleep=lambda s: None, iterations=4,
     )
     assert len(store.pending()) == 5
     for i in range(5):

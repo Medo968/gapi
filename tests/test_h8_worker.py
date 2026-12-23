@@ -115,20 +115,19 @@ class _FailClient:
 
 
 def test_h8_llm_error_retries_then_attempts_exhausted(make_question):
+    """K2: a pass with only transient failures is treated as an outage.
+    Attempts are NOT bumped, so the row stays pending with 0 attempts.
+    It will never become review without a successful row in the same pass."""
     q = make_question("text", question_id="Q1")
     store = InMemorySubmissionStore()
     store.enqueue(_sub("S1"))
-    for attempt in (1, 2):
+    for _ in range(5):
         stats = run_once(store, {"Q1": q}, lambda _q: _FailClient(),
                          model="mock", provider="mock", max_attempts=3)
         assert store.get_status("S1") == "pending"
-        assert store.get_attempts("S1") == attempt
-        assert stats.graded == 0
-    run_once(store, {"Q1": q}, lambda _q: _FailClient(),
-             model="mock", provider="mock", max_attempts=3)
-    assert store.get_status("S1") == "review"
-    g = store.get_grade("S1")
-    assert "attempts_exhausted" in g.flags and "llm_error" in g.flags
+        assert store.get_attempts("S1") == 0
+        assert stats.outage is True
+
 
 
 def test_h8_too_long_saved_immediately(make_question):
