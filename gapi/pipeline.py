@@ -100,6 +100,7 @@ class Pipeline:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.budget = budget
         self._pause_check = pause_check
+        self._breaker_tripped = False
 
         self.calls = 0
         self.retry_calls = 0
@@ -216,9 +217,17 @@ class Pipeline:
         if (self.config.breaker_fails > 0
                 and self.pass_state.consecutive_failures >= self.config.breaker_fails
                 and not self._had_success_in_grade):
-            raise ProviderUnavailable(
-                f"breaker tripped after {self._consecutive_failures} consecutive failures"
-            )
+            # R1: record the batch that tripped the breaker as transient so the
+            # worker can count it, then signal the breaker trip.
+            for key, grader, _ in items:
+                grade = self._grade_from_items("PENDING", grader, (), tier=3, reply=None)
+                results[key] = grade.model_copy(update={
+                    "status": "review",
+                    "tier": 3,
+                    "flags": list(grade.flags) + ["llm_error"],
+                })
+            self._breaker_tripped = True
+            return
         logger.error("LLM call failed (attempt %d/%d): %s", attempt, 2, exc)
         if attempt == 1:
             self.retry_calls += 1
@@ -330,7 +339,8 @@ class Pipeline:
 
         pool = ThreadPoolExecutor(max_workers=concurrency)
         try:
-            while fatal is None and (queue or inflight):
+            while (fatal is None and not self._breaker_tripped
+                   and (queue or inflight)):
                 while not paused and queue and len(inflight) < concurrency:
                     if self._pause_check is not None and self._pause_check():
                         paused = True
@@ -366,6 +376,8 @@ class Pipeline:
                     if outstanding[root] == 0:
                         for key, _, _ in chunks[root]:
                             emit_for_key(key)
+                    if self._breaker_tripped:
+                        break
                     if fatal is not None:
                         break
         finally:
@@ -385,6 +397,10 @@ class Pipeline:
                     for key, _, _ in chunks[root]:
                         emit_for_key(key)
             pool.shutdown(wait=True, cancel_futures=False)
+        if self._breaker_tripped:
+            raise ProviderUnavailable(
+                f"breaker tripped after {self._consecutive_failures} consecutive failures"
+            )
         if fatal is not None:
             raise fatal
         if paused:
@@ -409,6 +425,7 @@ class Pipeline:
         
         self._consecutive_failures = 0
         self._had_success_in_grade = False
+        self._breaker_tripped = False
 
         seen_ids: set[str] = set()
         entries: list[tuple[Submission, str, str, str]] = []
@@ -500,6 +517,10 @@ class Pipeline:
                 self._run_batch(chunk, results, attempt=1)
                 for key, _, _ in chunk:
                     emit_for_key(key)
+                if self._breaker_tripped:
+                    raise ProviderUnavailable(
+                        f"breaker tripped after {self._consecutive_failures} consecutive failures"
+                    )
         else:
             self._run_concurrent(pending, results, emit_for_key)
 

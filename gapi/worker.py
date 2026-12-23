@@ -190,7 +190,12 @@ def run_once(
     n_questions = 0
     n_pending = 0
 
+    visited_qids: set[str] = set()
+
+    from .router import routing_config_from_question
+
     for qid in sorted(questions):
+        visited_qids.add(qid)
         question = questions[qid]
         client = None
         after_id = 0
@@ -212,7 +217,6 @@ def run_once(
             subs = [sub for _, sub in page]
             n_pending += len(subs)
 
-            from .router import routing_config_from_question
             pipe = Pipeline(
                 question, client,
                 model=model, provider=provider,
@@ -228,8 +232,10 @@ def run_once(
             )
             buffer.cache_flush = pipe.flush_cache
             transient: list = []
+            handled_ids: set[str] = set()
 
             def on_grade(grade):
+                handled_ids.add(grade.submission_id)
                 if "llm_error" in grade.flags and "rejected_by_provider" not in grade.flags:
                     transient.append(grade)
                 else:
@@ -239,24 +245,126 @@ def run_once(
                 pipe.grade(subs, on_grade=on_grade)
             except ProviderUnavailable as exc:
                 _flush_buffer(buffer, store)
-                logger.warning(
-                    "worker: provider outage (%s); %d row(s) left pending, stopping pass",
-                    exc, len(subs),
-                )
-                if pass_state.had_success and all_transient:
-                    ids = [g.submission_id for g in all_transient]
-                    counts = store.bump_attempts(ids)
-                    for g in all_transient:
-                        n = counts.get(g.submission_id)
-                        if n is None:
-                            n = store.get_attempts(g.submission_id)
-                        if n >= max_attempts:
-                            buffer.add(g.model_copy(update={
-                                "flags": list(g.flags) + ["attempts_exhausted"],
-                            }))
-                    _flush_buffer(buffer, store)
-                return RunStats(questions=n_questions, pending=n_pending,
-                                graded=buffer.total, outage=True)
+
+                # R1: a breaker trip may be one poisoned batch, not an outage.
+                # Probe one batch not tried this pass: another question first,
+                # otherwise the newest unhandled rows of this page.
+                probe_question = None
+                probe_subs: list = []
+                for other_qid in sorted(questions):
+                    if other_qid == qid or other_qid in visited_qids:
+                        continue
+                    other_page = store.pending_page(other_qid, limit=batch_size,
+                                                    after_id=0, exclude_tenants=paused)
+                    if other_page:
+                        probe_question = questions[other_qid]
+                        probe_subs = [sub for _, sub in other_page[:batch_size]]
+                        break
+                if not probe_subs:
+                    remaining = [sub for sub in subs
+                                 if sub.submission_id not in handled_ids]
+                    probe_subs = remaining[-batch_size:]
+                    probe_question = question
+
+                probe_ok = False
+                probe_ids: set[str] = set()
+                if probe_subs:
+                    probe_client = client_factory(probe_question)
+                    probe_pipe = Pipeline(
+                        probe_question, probe_client,
+                        model=model, provider=provider,
+                        cache=active_cache,
+                        config=PipelineConfig(batch_size=batch_size,
+                                              max_answer_chars=max_answer_chars,
+                                              concurrency=1,
+                                              breaker_fails=1,
+                                              routing=routing_config_from_question(
+                                                  probe_question, injection_words=injection_words)),
+                        budget=budget,
+                        pause_check=(lambda: os.path.exists(pause_file)) if pause_file else None,
+                    )
+                    try:
+                        probe_grades = probe_pipe.grade(probe_subs)
+                        probe_ok = True
+                    except ProviderUnavailable:
+                        probe_ok = False
+                    except Paused:
+                        _flush_buffer(buffer, store)
+                        return RunStats(questions=n_questions, pending=n_pending,
+                                        graded=buffer.total, paused=True)
+                    if probe_ok:
+                        for grade in probe_grades:
+                            if "llm_error" in grade.flags and "rejected_by_provider" not in grade.flags:
+                                transient.append(grade)
+                            else:
+                                buffer.add(grade)
+                    probe_ids = {sub.submission_id for sub in probe_subs}
+
+                if not probe_ok:
+                    logger.warning(
+                        "worker: provider outage (%s); probe failed, stopping pass",
+                        exc,
+                    )
+                    if transient:
+                        all_transient.extend(transient)
+                    if pass_state.had_success and all_transient:
+                        ids = [g.submission_id for g in all_transient]
+                        counts = store.bump_attempts(ids)
+                        for g in all_transient:
+                            n = counts.get(g.submission_id)
+                            if n is None:
+                                n = store.get_attempts(g.submission_id)
+                            if n >= max_attempts:
+                                buffer.add(g.model_copy(update={
+                                    "flags": list(g.flags) + ["attempts_exhausted"],
+                                }))
+                        _flush_buffer(buffer, store)
+                    return RunStats(questions=n_questions, pending=n_pending,
+                                    graded=buffer.total, outage=True)
+
+                # The probe succeeded: the provider is up. Failed rows are
+                # transient for this pass; finish this page with the breaker
+                # off so the remaining rows are still graded.
+                pass_state.had_success = True
+                cont_subs = [sub for sub in subs
+                             if sub.submission_id not in handled_ids
+                             and sub.submission_id not in probe_ids]
+                if cont_subs:
+                    cont_client = client_factory(question)
+                    cont_pipe = Pipeline(
+                        question, cont_client,
+                        model=model, provider=provider,
+                        cache=active_cache,
+                        config=PipelineConfig(batch_size=batch_size,
+                                              max_answer_chars=max_answer_chars,
+                                              concurrency=concurrency,
+                                              breaker_fails=0,
+                                              pass_state=pass_state,
+                                              routing=routing_config_from_question(
+                                                  question, injection_words=injection_words)),
+                        budget=budget,
+                        pause_check=(lambda: os.path.exists(pause_file)) if pause_file else None,
+                    )
+                    buffer.cache_flush = cont_pipe.flush_cache
+
+                    def on_cont_grade(grade):
+                        if "llm_error" in grade.flags and "rejected_by_provider" not in grade.flags:
+                            transient.append(grade)
+                        else:
+                            buffer.add(grade)
+
+                    try:
+                        cont_pipe.grade(cont_subs, on_grade=on_cont_grade)
+                    except Paused:
+                        _flush_buffer(buffer, store)
+                        return RunStats(questions=n_questions, pending=n_pending,
+                                        graded=buffer.total, paused=True)
+                    except ProviderUnavailable:
+                        pass
+                if transient:
+                    all_transient.extend(transient)
+                _flush_buffer(buffer, store)
+                continue
             except Paused:
                 _flush_buffer(buffer, store)
                 if not pause_logged:
