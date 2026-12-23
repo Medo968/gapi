@@ -524,16 +524,15 @@ def main(argv=None, env=None) -> int:
 
     try:
         from .router import load_injection_words
-        try:
-            injection_words = load_injection_words()
-        except (OSError, ValueError) as exc:
-            print(f"ERROR: cannot load injection words: {exc}", file=sys.stderr)
-            return 2
-        if not injection_words:
-            print("ERROR: injection words list is empty", file=sys.stderr)
-            return 2
+        injection_words = load_injection_words()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot load injection words: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"ERROR: cannot load injection words: {exc}", file=sys.stderr)
+        return 2
+    if not injection_words:
+        print("ERROR: injection words list is empty", file=sys.stderr)
         return 2
 
     gate = LLMGate(max_rps=settings.llm_max_rps, max_tpm=settings.llm_max_tpm)

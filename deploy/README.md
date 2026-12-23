@@ -166,3 +166,17 @@ thread; all store reads/writes (fetch due events, mark delivered, bump attempts,
 netguard re-validation) stay on the calling thread, same rule as H7. At most one in-flight
 event per tenant (schedule by tenant, skip if busy). Retry delays and the dead-after-8 rule
 are unchanged. Serial delivery (concurrency=1) is still supported for debugging.
+
+## K1 routing and K2/R1 outage behaviour
+
+- K1: the worker loads the injection word list at startup. A missing,
+  unreadable or empty list exits with status 2. A question with `pass_mark`
+  set routes answers near the mark to `review` (`near_pass_mark`), and a
+  question with `length_max` set routes over-long answers to `review`
+  (`unusual_length`).
+- K2/R1: a provider outage (breaker trips and the probe batch also fails)
+  ends the pass with `outage=True`; attempts are bumped only if at least one
+  call succeeded during the pass, and rows that reach `max_attempts` are
+  graded `review` with `attempts_exhausted`. A poisoned batch that trips the
+  breaker but is followed by a successful probe is treated as a transient
+  row failure, not an outage, so other rows keep being graded.

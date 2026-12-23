@@ -126,27 +126,38 @@ def test_recovery_on_later_pass(tmp_path, make_question):
 
 
 def test_row_specific_failure_no_breaker(tmp_path, make_question):
-    # 25 rows -> batch1 S000-S019 (20, succeeds), batch2 S020-S024 (5, fails).
-    # The poisoned batch is retried across passes and exhausts; the breaker
-    # never trips because batch1 succeeds in pass 1 and the lone partial batch
-    # only makes 2 calls/pass (< breaker_fails=5).
-    q = make_question("text", question_id="Q1")
+    # Q1 has 25 rows: S000-S019 (one full batch of 20, succeeds) and S020-S024
+    # (a partial batch of 5, always 503). Good rows in Q2 are added before each
+    # pass so every pass has at least one success (R1: attempts are bumped only
+    # when the pass had a success). The breaker never trips: the full batch
+    # succeeds and the failing partial batch makes only 2 calls per pass.
+    q1 = make_question("text", question_id="Q1")
+    q2 = make_question("text", question_id="Q2")
     store = _setup_store(tmp_path, n=25)
     client = _SmallBatchFailsClient()
-    worker_mod.loop(
-        store, {"Q1": q}, lambda _q: client,
-        model="mock", provider="mock",
-        batch_size=20, concurrency=1,
-        interval_s=1.0, outage_backoff_max_s=10.0,
-        breaker_fails=5, max_attempts=3, sleep=lambda s: None, iterations=3,
-    )
+    for pass_no in range(1, 4):
+        for i in range(20):
+            store.enqueue(
+                Submission(
+                    submission_id=f"G{pass_no}_{i:02d}",
+                    student_id="STU",
+                    question_id="Q2",
+                    answer=f"good answer {pass_no}-{i}",
+                )
+            )
+        worker_mod.loop(
+            store, {"Q1": q1, "Q2": q2}, lambda _q: client,
+            model="mock", provider="mock",
+            batch_size=20, concurrency=1,
+            interval_s=1.0, outage_backoff_max_s=10.0,
+            breaker_fails=5, max_attempts=3, sleep=lambda s: None, iterations=1,
+        )
     for i in range(20):
         assert store.get_status(f"S{i:03d}") == "auto", f"S{i:03d} should be auto"
     for i in range(20, 25):
         sid = f"S{i:03d}"
         assert store.get_status(sid) == "review", f"{sid} should be review"
         assert "attempts_exhausted" in store.get_grade(sid).flags
-
 
 def test_audit_reproduction_5_rows_4_passes(tmp_path, make_question):
     """5 rows = one batch = 2 calls/pass. With the K2 fix the pass-level

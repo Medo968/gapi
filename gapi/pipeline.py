@@ -390,8 +390,10 @@ class Pipeline:
                         reply = fut.result()
                         self._record_usage(reply)
                         self._process_reply(items, results, attempt, reply, enqueue(root))
-                except Exception:
-                    pass
+                except Exception as proc_exc:
+                    logger.exception("pipeline: reply processing failed: %s: %s", type(proc_exc).__name__, proc_exc)
+                    fatal = proc_exc
+                    break
                 outstanding[root] -= 1
                 if outstanding[root] == 0:
                     for key, _, _ in chunks[root]:
