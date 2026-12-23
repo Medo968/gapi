@@ -124,6 +124,18 @@ def _migration_7_pg(cur) -> None:
         "ON submissions (question_id, id) WHERE status = 'pending'"
     )
 
+
+def _migration_8_pg(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS exam_boxes ("
+        "tenant_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "config_json JSONB NOT NULL, "
+        "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "PRIMARY KEY (tenant_id, exam_id))"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -132,6 +144,7 @@ PG_MIGRATIONS = (
     (5, _migration_5_pg),
     (6, _migration_6_pg),
     (7, _migration_7_pg),
+    (8, _migration_8_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -855,6 +868,56 @@ class PgStore:
                 "UPDATE webhook_outbox SET attempts = %s, next_attempt_at = %s, last_error = %s, dead = %s WHERE id = %s",
                 (attempts, next_attempt_at, last_error, bool(dead), event_id))
         self.conn.commit()
+
+    # ---- GAPISP v2.0 Task 3: Exam Box configs ----
+    def upsert_exam_box(self, config):
+        from .exam_box import ExamBoxConfig
+        cfg = config if isinstance(config, ExamBoxConfig) else ExamBoxConfig.model_validate(config)
+        cfg = cfg.with_updated_timestamp()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO exam_boxes (tenant_id, exam_id, config_json, updated_at) "
+                "VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (tenant_id, exam_id) DO UPDATE SET "
+                "config_json = EXCLUDED.config_json, updated_at = EXCLUDED.updated_at",
+                (cfg.tenant_id, cfg.exam_id, Jsonb(cfg.model_dump(mode="json")), cfg.updated_at),
+            )
+        self.conn.commit()
+        return cfg
+
+    def get_exam_box(self, tenant_id: str, exam_id: str):
+        from .exam_box import ExamBoxConfig
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT config_json, updated_at FROM exam_boxes WHERE tenant_id = %s AND exam_id = %s",
+                (tenant_id, exam_id),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        data = dict(row[0])
+        data["updated_at"] = str(row[1])
+        return ExamBoxConfig.model_validate(data)
+
+    def list_exam_boxes(self, tenant_id: str | None = None):
+        from .exam_box import ExamBoxConfig
+        with self.conn.cursor() as cur:
+            if tenant_id is not None:
+                cur.execute(
+                    "SELECT config_json, updated_at FROM exam_boxes WHERE tenant_id = %s ORDER BY exam_id",
+                    (tenant_id,),
+                )
+            else:
+                cur.execute(
+                    "SELECT config_json, updated_at FROM exam_boxes ORDER BY tenant_id, exam_id",
+                )
+            rows = cur.fetchall()
+        out = []
+        for raw, updated_at in rows:
+            data = dict(raw)
+            data["updated_at"] = str(updated_at)
+            out.append(ExamBoxConfig.model_validate(data))
+        return out
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

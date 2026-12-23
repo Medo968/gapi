@@ -99,7 +99,8 @@ def test_prefix_carries_question_and_every_rubric_item(make_question):
     p = build_prefix(q)
     assert q.text in p
     for item in q.items:
-        assert f"- {item.id} [" in p
+        sign = "-" if item.polarity == "deduct" else "+"
+        assert f"- {item.id}|{sign}" in p
         assert item.text_ar in p
 
 
@@ -129,9 +130,9 @@ def test_calibration_answers_are_normalized(make_question):
 
 def test_points_render_without_float_noise(make_question):
     p = build_prefix(make_question("text"))
-    assert "- R1 [1] " in p
-    assert "- R2 [0.5] " in p
-    assert "[1.0]" not in p
+    assert "- R1|+1|" in p
+    assert "- R2|+0.5|" in p
+    assert "|+1.0|" not in p
 
 
 def test_english_rubric_text_included_when_present(make_question):

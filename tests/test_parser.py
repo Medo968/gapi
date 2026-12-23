@@ -50,7 +50,7 @@ DIRTY_REPLIES = [
 
 
 def test_line_regex_is_exactly_the_contract_regex():
-    assert LINE_RE.pattern == r"^(\d+)\|(-|R\d+(,R\d+)*)(\|L)?$"
+    assert LINE_RE.pattern == r"^(\d+)\|(-|[RP]\d+(,[RP]\d+)*)(\|L)?$"
 
 
 # ------------------------------------------------------------------- valid ----

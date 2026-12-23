@@ -1,8 +1,17 @@
-"""Score and reason computation (T4).
+"""Score and reason computation (T4, extended for GAPISP v2.0 Task 2 polarity).
 
 The model returns rubric item IDs only. Every number and every word of
 explanation is produced here, in code, from the rubric. Nothing is typed by hand
 and nothing is taken from the model's prose.
+
+Polarity:
+  * ``add`` items add ``points`` when earned; missing ``add`` items produce
+    "Missing items: ..." / "البنود الناقصة: ...".
+  * ``deduct`` items subtract ``points`` when matched; matched ``deduct`` items
+    produce "Deducted: ..." / "تم خصم: ...".
+  * Penalty-only rubrics (no ``add`` items) start from ``question.max_score``
+    and subtract matched ``deduct`` items.
+  * Final scores are clamped to ``[0.0, question.max_score]``.
 
 F8: an empty answer scores zero in EVERY profile. A symbol-only answer scores
 zero in the `text` profile ONLY, because "<" and "=" are legitimate whole
@@ -31,6 +40,10 @@ REASON_ALL_MET = {
 REASON_MISSING = {
     "ar": "البنود الناقصة: {items}",
     "en": "Missing items: {items}",
+}
+REASON_DEDUCTED = {
+    "ar": "تم خصم: {items}",
+    "en": "Deducted: {items}",
 }
 REASON_EMPTY = {
     "ar": "إجابة فارغة: لا توجد بنود مستوفاة.",
@@ -81,13 +94,35 @@ def awarded_items(question: Question, item_ids: Sequence[str] | str) -> tuple[st
 
 
 def missing_items(question: Question, item_ids: Sequence[str] | str) -> tuple[RubricItem, ...]:
+    """Return missing 'add' rubric items in rubric order."""
     chosen = set(awarded_items(question, item_ids))
-    return tuple(item for item in question.items if item.id not in chosen)
+    return tuple(
+        item for item in question.items
+        if item.polarity == "add" and item.id not in chosen
+    )
+
+
+def deducted_items(question: Question, item_ids: Sequence[str] | str) -> tuple[RubricItem, ...]:
+    """Return matched 'deduct' rubric items in rubric order."""
+    chosen = set(awarded_items(question, item_ids))
+    return tuple(
+        item for item in question.items
+        if item.polarity == "deduct" and item.id in chosen
+    )
 
 
 def score_items(question: Question, item_ids: Sequence[str] | str) -> float:
     chosen = set(awarded_items(question, item_ids))
-    return _sum_points(item for item in question.items if item.id in chosen)
+    has_add = any(item.polarity == "add" for item in question.items)
+    earned_add = _sum_points(
+        item for item in question.items if item.polarity == "add" and item.id in chosen
+    )
+    applied_deduct = _sum_points(
+        item for item in question.items if item.polarity == "deduct" and item.id in chosen
+    )
+    base = earned_add if has_add else question.max_score
+    raw = round(base - applied_deduct, 6)
+    return min(question.max_score, max(0.0, raw))
 
 
 def forced_zero_reason(question: Question, grader_form: str) -> str | None:
@@ -118,13 +153,22 @@ def reason_text(
         return REASON_SYMBOL_ONLY[lang]
 
     missing = missing_items(question, item_ids)
-    if not missing:
+    deducted = deducted_items(question, item_ids)
+    if not missing and not deducted:
         return REASON_ALL_MET[lang]
 
-    rendered = _SEPARATOR[lang].join(
-        f"{item.id} ({_item_text(item, lang)})" for item in missing
-    )
-    return REASON_MISSING[lang].format(items=rendered)
+    parts: list[str] = []
+    if missing:
+        rendered_missing = _SEPARATOR[lang].join(
+            f"{item.id} ({_item_text(item, lang)})" for item in missing
+        )
+        parts.append(REASON_MISSING[lang].format(items=rendered_missing))
+    if deducted:
+        rendered_deducted = _SEPARATOR[lang].join(
+            f"{item.id} ({_item_text(item, lang)})" for item in deducted
+        )
+        parts.append(REASON_DEDUCTED[lang].format(items=rendered_deducted))
+    return _SEPARATOR[lang].join(parts)
 
 
 def score_answer(
@@ -140,8 +184,8 @@ def score_answer(
 
     return ScoreResult(
         item_ids=ids,
-        score=score_items(question, ids),
-        max_score=_sum_points(question.items),
+        score=0.0 if zero is not None else score_items(question, ids),
+        max_score=question.max_score,
         reason=reason_text(question, ids, forced_zero=zero),
         forced_zero=zero,
     )

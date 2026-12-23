@@ -48,9 +48,13 @@ Fix Pass 6 (H0-H11) complete. Fix Pass 7 (J0-J8) complete:
 Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified
 until a live smoke run confirms it (see LIVE_RUNBOOK.md). Provider limits (RPS/TPM/
 concurrency/prompt caching) are unknown; GAPI_LLM_CONCURRENCY=4 is a placeholder.
-No accuracy claim is possible: the repo ships no real teacher gold set.
+No accuracy claim is possible yet: `evals/gold/` is seeded with a clearly
+labeled **synthetic placeholder** gold set (`synthetic_chemistry_en.jsonl`,
+`synthetic_chemistry_ar.jsonl`) for CI plumbing only. Real teacher-graded gold
+data must replace it before launch. The evaluator (`python -m gapi.evals.gold`)
+refuses to report a pass on synthetic data unless `--allow-synthetic` is passed.
 See deploy/README.md for the two-server deployment and LIVE_RUNBOOK.md for live checks.
-Still open: live smoke test (needs API key); pricing unverified until then.
+Still open: live smoke test (needs API key); pricing unverified until then; real teacher gold set.
 
 ## Tenancy (fix pass H4)
 

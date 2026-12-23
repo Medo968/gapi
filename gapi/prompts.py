@@ -83,7 +83,11 @@ def _check_answer(answer: object, index: int) -> None:
             )
 
 
-def build_prefix(question: Question) -> str:
+def build_prefix(
+    question: Question,
+    *,
+    calibration_limit: int | None = None,
+) -> str:
     """Fixed per question. Contains no answer, no index and no batch size."""
     order = {item_id: n for n, item_id in enumerate(question.item_ids)}
 
@@ -98,12 +102,16 @@ def build_prefix(question: Question) -> str:
     parts.append("")
     parts.append("Rubric items:")
     for item in question.items:
-        parts.append(f"- {item.id} [{_points(item.points)}] {_oneline(item.text_ar)}")
+        sign = "-" if item.polarity == "deduct" else "+"
+        parts.append(f"- {item.id}|{sign}{_points(item.points)}|{_oneline(item.text_ar)}")
         if item.text_en is not None:
             parts.append(f"    EN: {_oneline(item.text_en)}")
     parts.append("")
     parts.append("Calibration (answer -> earned items):")
-    for cal in question.calibration:
+    cal_items = question.calibration
+    if calibration_limit is not None:
+        cal_items = cal_items[: max(0, calibration_limit)]
+    for cal in cal_items:
         answer = normalize(cal.answer, question)[0]
         ids = ",".join(sorted(cal.item_ids, key=order.__getitem__)) or "-"
         parts.append(f"{_OPEN}{answer}{_CLOSE} -> {ids}")
@@ -122,5 +130,13 @@ def build_batch(prefix: str, answers: Sequence[str]) -> str:
     return prefix + "\n".join(lines) + "\n"
 
 
-def build_payload(question: Question, answers: Sequence[str]) -> str:
-    return build_batch(build_prefix(question), answers)
+def build_payload(
+    question: Question,
+    answers: Sequence[str],
+    *,
+    calibration_limit: int | None = None,
+) -> str:
+    return build_batch(
+        build_prefix(question, calibration_limit=calibration_limit),
+        answers,
+    )

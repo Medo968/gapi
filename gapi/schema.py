@@ -14,12 +14,13 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-# R<n> is a canonical positive integer, no leading zeros. The wire regex R\d+ is
-# looser; R0 / R01 therefore land as "unknown item" and invalidate a line.
-ItemId = Annotated[str, Field(pattern=r"^R[1-9]\d*$")]
+# R<n> (reward/add) or P<n> (penalty/deduct) with a positive integer and no leading zeros.
+# The wire regex [RP]\d+ is looser; R0 / R01 / P0 / P01 therefore land as "unknown item".
+ItemId = Annotated[str, Field(pattern=r"^[RP][1-9]\d*$")]
 NonEmptyText = Annotated[str, Field(min_length=1)]
 Points = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 NonNegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+Polarity = Literal["add", "deduct"]
 
 Lang = Literal["ar", "en"]
 Profile = Literal["text", "strict", "math"]
@@ -61,6 +62,7 @@ class RubricItem(_Contract):
     text_ar: NonEmptyText
     text_en: NonEmptyText | None = None
     points: Points
+    polarity: Polarity = "add"
 
     @field_validator("text_ar", "text_en")
     @classmethod
@@ -137,7 +139,10 @@ class Question(_Contract):
 
     @property
     def max_score(self) -> float:
-        """Rubric total. Per-submission scoring lives in scoring.py (T4)."""
+        """Rubric total. Sums 'add' items; falls back to 'deduct' sum for penalty-only rubrics."""
+        add_items = [item.points for item in self.items if item.polarity == "add"]
+        if add_items:
+            return round(math.fsum(add_items), 6)
         return round(math.fsum(item.points for item in self.items), 6)
 
 

@@ -149,6 +149,18 @@ def _migration_7_sqlite(cur) -> None:
         "ON submissions (question_id, id) WHERE status = 'pending'"
     )
 
+
+def _migration_8_sqlite(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS exam_boxes ("
+        "tenant_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "config_json TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "PRIMARY KEY (tenant_id, exam_id))"
+    )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -157,6 +169,7 @@ MIGRATIONS = (
     (5, _migration_5_sqlite),
     (6, _migration_6_sqlite),
     (7, _migration_7_sqlite),
+    (8, _migration_8_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -538,6 +551,26 @@ class InMemorySubmissionStore:
                 e["next_attempt_at"] = next_attempt_at
                 e["last_error"] = last_error
                 e["dead"] = bool(dead)
+
+    # ---- GAPISP v2.0 Task 3: Exam Box configs ----
+    def upsert_exam_box(self, config):
+        from .exam_box import ExamBoxConfig
+        if not hasattr(self, "_exam_boxes"):
+            self._exam_boxes = {}
+        cfg = config if isinstance(config, ExamBoxConfig) else ExamBoxConfig.model_validate(config)
+        cfg = cfg.with_updated_timestamp()
+        self._exam_boxes[(cfg.tenant_id, cfg.exam_id)] = cfg
+        return cfg
+
+    def get_exam_box(self, tenant_id: str, exam_id: str):
+        return getattr(self, "_exam_boxes", {}).get((tenant_id, exam_id))
+
+    def list_exam_boxes(self, tenant_id: str | None = None):
+        items = list(getattr(self, "_exam_boxes", {}).values())
+        if tenant_id is not None:
+            items = [c for c in items if c.tenant_id == tenant_id]
+        items.sort(key=lambda c: (c.tenant_id, c.exam_id))
+        return items
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -1009,6 +1042,51 @@ class SqliteStore:
             "UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ?, last_error = ?, dead = ? WHERE id = ?",
             (attempts, next_attempt_at, last_error, 1 if dead else 0, event_id))
         self.conn.commit()
+
+    # ---- GAPISP v2.0 Task 3: Exam Box configs ----
+    def upsert_exam_box(self, config):
+        from .exam_box import ExamBoxConfig
+        cfg = config if isinstance(config, ExamBoxConfig) else ExamBoxConfig.model_validate(config)
+        cfg = cfg.with_updated_timestamp()
+        self.conn.execute(
+            "INSERT INTO exam_boxes (tenant_id, exam_id, config_json, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(tenant_id, exam_id) DO UPDATE SET "
+            "config_json = excluded.config_json, updated_at = excluded.updated_at",
+            (cfg.tenant_id, cfg.exam_id, cfg.model_dump_json(), cfg.updated_at),
+        )
+        self.conn.commit()
+        return cfg
+
+    def get_exam_box(self, tenant_id: str, exam_id: str):
+        from .exam_box import ExamBoxConfig
+        row = self.conn.execute(
+            "SELECT config_json, updated_at FROM exam_boxes WHERE tenant_id = ? AND exam_id = ?",
+            (tenant_id, exam_id),
+        ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        data["updated_at"] = row[1]
+        return ExamBoxConfig.model_validate(data)
+
+    def list_exam_boxes(self, tenant_id: str | None = None):
+        from .exam_box import ExamBoxConfig
+        if tenant_id is not None:
+            rows = self.conn.execute(
+                "SELECT config_json, updated_at FROM exam_boxes WHERE tenant_id = ? ORDER BY exam_id",
+                (tenant_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT config_json, updated_at FROM exam_boxes ORDER BY tenant_id, exam_id",
+            ).fetchall()
+        out = []
+        for raw, updated_at in rows:
+            data = json.loads(raw)
+            data["updated_at"] = updated_at
+            out.append(ExamBoxConfig.model_validate(data))
+        return out
 
 # -------------------------------------------------- factory (P2-17) ------
 

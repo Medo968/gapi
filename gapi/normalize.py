@@ -105,8 +105,17 @@ def _strip_hash_punctuation(s: str) -> str:
     return "".join(out)
 
 
-def normalize(answer: str, question: Question) -> tuple[str, str]:
+def normalize(
+    answer: str,
+    question: Question,
+    *,
+    unify_taa_marbuta_in_hash: bool = False,
+    subject_mode: str | None = None,
+) -> tuple[str, str]:
     profile = question.profile
+    if subject_mode == "math_science" and profile == "text":
+        # Preserve digits, minus, decimal point, %, <, >, =, subscripts in both forms
+        profile = "math"
     form = _FORMS[profile]
 
     s = unicodedata.normalize(form, answer)
@@ -132,5 +141,9 @@ def normalize(answer: str, question: Question) -> tuple[str, str]:
         hash_form = _WS.sub(" ", _strip_hash_punctuation(grader_form)).strip()
     else:
         hash_form = grader_form
+
+    if unify_taa_marbuta_in_hash:
+        # Applied ONLY to hash_form, never to grader_form.
+        hash_form = hash_form.replace("\u0629", "\u0647")
 
     return grader_form, hash_form

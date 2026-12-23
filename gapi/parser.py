@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 from .schema import Question
 
-LINE_RE = re.compile(r"^(\d+)\|(-|R\d+(,R\d+)*)(\|L)?$")
+LINE_RE = re.compile(r"^(\d+)\|(-|[RP]\d+(,[RP]\d+)*)(\|L)?$")
 
 NO_ITEMS = "-"
 

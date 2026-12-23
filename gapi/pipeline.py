@@ -87,6 +87,8 @@ class Pipeline:
         clock: Callable[[], datetime] | None = None,
         budget: "Budget | None" = None,
         pause_check: Callable[[], bool] | None = None,
+        exam_box: Any = None,
+        config_source_map: dict[str, str] | None = None,
     ):
         if not model or not provider:
             raise ValueError("model and provider are required for cache keying")
@@ -100,6 +102,8 @@ class Pipeline:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.budget = budget
         self._pause_check = pause_check
+        self.exam_box = exam_box
+        self.config_source_map = dict(config_source_map) if config_source_map else {}
         self._breaker_tripped = False
 
         self.calls = 0
@@ -121,10 +125,26 @@ class Pipeline:
         self._consecutive_failures = 0
 
     # -- helpers -------------------------------------------------------------
+    def _effective_scope(self) -> str | None:
+        if self.exam_box is None:
+            return None
+        return self.exam_box.effective_cache_scope_value()
+
+    def _effective_batch_size(self) -> int:
+        if self.exam_box is not None:
+            return self.exam_box.batch_size
+        return self.config.batch_size
+
+    def _effective_calibration_limit(self) -> int | None:
+        if self.exam_box is None:
+            return None
+        return self.exam_box.effective_calibration_limit()
+
     def _key(self, hash_form: str) -> str:
         return question_cache_key(
             self.question, hash_form,
             model=self.model, provider=self.provider, prompt_version=self.prompt_version,
+            scope=self._effective_scope(),
         )
 
     def _grade_from_items(
@@ -179,7 +199,11 @@ class Pipeline:
     # -- batching ------------------------------------------------------------
     def _prepare_payload(self, items: list[tuple[str, str, str]]) -> str:
         """Build the prompt and enforce the run token cap (calling thread)."""
-        payload = build_payload(self.question, [g for _, g, _ in items])
+        payload = build_payload(
+            self.question,
+            [g for _, g, _ in items],
+            calibration_limit=self._effective_calibration_limit(),
+        )
         if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
             raise BudgetExceeded("run token cap reached")
         return payload
@@ -321,7 +345,7 @@ class Pipeline:
         like the serial path when a fatal raises mid-chunk.
         """
         concurrency = self.config.concurrency
-        chunks = list(_chunks(pending, self.config.batch_size))
+        chunks = list(_chunks(pending, self._effective_batch_size()))
         queue: deque = deque((i, chunk, 1) for i, chunk in enumerate(chunks))
         outstanding = {i: 1 for i in range(len(chunks))}
         inflight: dict = {}
@@ -433,7 +457,16 @@ class Pipeline:
             if sub.submission_id in seen_ids:
                 raise ValueError(f"duplicate submission_id: {sub.submission_id}")
             seen_ids.add(sub.submission_id)
-            grader, hash_form = normalize(sub.answer, self.question)
+            grader, hash_form = normalize(
+                sub.answer,
+                self.question,
+                unify_taa_marbuta_in_hash=(
+                    self.exam_box.unify_taa_marbuta_in_hash if self.exam_box is not None else False
+                ),
+                subject_mode=(
+                    self.exam_box.subject_mode if self.exam_box is not None else None
+                ),
+            )
             key = self._key(hash_form)
             self._hash_of[key] = hash_form
             entries.append((sub, grader, hash_form, key))
@@ -511,7 +544,7 @@ class Pipeline:
 
         # Phase 2: batch the pending items, emit per-chunk as soon as known
         if self.config.concurrency == 1:
-            for chunk in _chunks(pending, self.config.batch_size):
+            for chunk in _chunks(pending, self._effective_batch_size()):
                 self._run_batch(chunk, results, attempt=1)
                 for key, _, _ in chunk:
                     emit_for_key(key)

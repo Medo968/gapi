@@ -55,8 +55,12 @@ def cache_key(
     grading_config_version: str,
     content_version: str,
     hash_form: str,
+    *,
+    scope: str | None = None,
 ) -> str:
-    return _digest([exam_id, question_id, rubric_version, grading_config_version, content_version, hash_form])
+    if scope is None:
+        return _digest([exam_id, question_id, rubric_version, grading_config_version, content_version, hash_form])
+    return _digest([scope, exam_id, question_id, rubric_version, grading_config_version, content_version, hash_form])
 
 
 def question_cache_key(
@@ -66,12 +70,17 @@ def question_cache_key(
     model: str,
     provider: str,
     prompt_version: str,
+    scope: str | None = None,
 ) -> str:
     """Preferred entry point: profile and fold flag are read off the question,
     so a caller cannot pass a config that disagrees with the normalization.
     The question content version is folded in so editing question text, rubric
     text/points, or calibration answers without bumping rubric_version changes
-    the key."""
+    the key.
+
+    When ``scope`` is provided (tenant_id or literal ``GLOBAL``), it is folded
+    into the hash key for cross-tenant cache isolation (GAPISP v2.0 Task 5).
+    """
     config_version = grading_config_version(
         model, provider, prompt_version, question.profile, question.fold_letters
     )
@@ -83,6 +92,7 @@ def question_cache_key(
         config_version,
         content_version,
         hash_form,
+        scope=scope,
     )
 
 
@@ -95,7 +105,7 @@ def question_content_version(question: Question) -> str:
     parts = [
         question.text,
         sorted(
-            [(item.id, item.text_ar, item.text_en, item.points) for item in question.items],
+            [(item.id, item.text_ar, item.text_en, item.points, item.polarity) for item in question.items],
             key=lambda x: x[0],
         ),
     ]
