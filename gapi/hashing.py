@@ -4,6 +4,16 @@
           [exam_id, question_id, rubric_version, grading_config_version,
            content_version, hash_form]
 
+    Cache entries written before the scope parameter existed used the 6-part
+    hash (scope=None). Task 3 added scope to the hash input for exam-box-driven
+    pipelines (tenant_id for tenant_isolated, "GLOBAL" for global_exam). Old
+    entries therefore become unreachable from exam-box code — a safe
+    fail-safe, not a bug. Legacy Pipeline instances constructed without an
+    exam_box still compute scope=None and still hit old entries. No data
+    migration is required. To reclaim space during an upgrade:
+    DELETE FROM cache_entries; (the cache is a hot-path optimisation and
+    rebuilds naturally).
+
     content_version (C7) hashes the question text, rubric item texts/points, and
     normalized calibration answers, so editing content without bumping
     rubric_version still invalidates the cache.

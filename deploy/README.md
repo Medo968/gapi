@@ -180,3 +180,18 @@ are unchanged. Serial delivery (concurrency=1) is still supported for debugging.
   graded `review` with `attempts_exhausted`. A poisoned batch that trips the
   breaker but is followed by a successful probe is treated as a transient
   row failure, not an outage, so other rows keep being graded.
+
+## Cache scope migration (GAPISP v2.0 Task 5)
+
+Cache entries written before the scope parameter existed used the 6-part hash
+(scope=None). Task 3 added scope to the hash input for exam-box-driven pipelines
+(tenant_id for tenant_isolated, "GLOBAL" for global_exam). Old entries therefore
+become unreachable from exam-box code — a safe fail-safe, not a bug: no data
+corruption, no cross-tenant leak. Legacy Pipeline instances constructed without
+an exam_box still compute scope=None and still hit old entries. No data migration
+is required.
+
+Optional cleanup to reclaim space during an upgrade (the cache is a hot-path
+optimisation and rebuilds naturally):
+
+    DELETE FROM cache_entries;
