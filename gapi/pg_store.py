@@ -136,6 +136,23 @@ def _migration_8_pg(cur) -> None:
     )
 
 
+def _migration_9_pg(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS questions ("
+        "tenant_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "rubric_version TEXT NOT NULL, "
+        "question_json JSONB NOT NULL, "
+        "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "PRIMARY KEY (tenant_id, question_id))"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_questions_tenant_exam "
+        "ON questions(tenant_id, exam_id)"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -145,6 +162,7 @@ PG_MIGRATIONS = (
     (6, _migration_6_pg),
     (7, _migration_7_pg),
     (8, _migration_8_pg),
+    (9, _migration_9_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -918,6 +936,54 @@ class PgStore:
             data["updated_at"] = str(updated_at)
             out.append(ExamBoxConfig.model_validate(data))
         return out
+
+    # ---- GAPISP v2.0 Task 4: questions registry ----
+    def save_question(self, tenant_id: str, question):
+        from .schema import Question as _Q
+        if not isinstance(question, _Q):
+            question = _Q.model_validate(question)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO questions (tenant_id, question_id, exam_id, rubric_version, question_json) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT (tenant_id, question_id) DO UPDATE SET "
+                "exam_id = EXCLUDED.exam_id, "
+                "rubric_version = EXCLUDED.rubric_version, "
+                "question_json = EXCLUDED.question_json, "
+                "updated_at = NOW()",
+                (tenant_id, question.question_id, question.exam_id,
+                 question.rubric_version, Jsonb(question.model_dump(mode="json"))),
+            )
+        self.conn.commit()
+        return question
+
+    def get_question(self, tenant_id: str, question_id: str):
+        from .schema import Question as _Q
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT question_json FROM questions WHERE tenant_id = %s AND question_id = %s",
+                (tenant_id, question_id),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return _Q.model_validate(dict(row[0]))
+
+    def list_questions(self, tenant_id: str | None = None, exam_id: str | None = None):
+        from .schema import Question as _Q
+        sql = "SELECT question_json FROM questions WHERE TRUE"
+        params = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant_id)
+        if exam_id is not None:
+            sql += " AND exam_id = %s"
+            params.append(exam_id)
+        sql += " ORDER BY question_id"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [_Q.model_validate(dict(r[0])) for r in rows]
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

@@ -117,3 +117,77 @@ def test_gold_validation_rejects_bad_score():
     )
     with pytest.raises(GoldSetError, match="expected_score"):
         evaluate_gold([bad], questions)
+
+
+@pytest.mark.parametrize("max_score,expected_tol", [
+    (5.0, 0.5),
+    (10.0, 1.0),
+    (20.0, 2.0),
+])
+def test_essay_tolerance_scales_with_max_score(max_score, expected_tol):
+    """Spec: essay tolerance is +-1 out of 10, scaled to max_score."""
+    questions = load_questions(DEFAULT_QUESTIONS_DIR)
+    q = questions["SAMPLE-EN-Q1"]
+    entry = GoldEntry(
+        question_id=q.question_id,
+        rubric_version=q.rubric_version,
+        answer_text="x",
+        expected_item_ids=[],
+        expected_score=0.0,
+        max_score=max_score,
+        question_type="essay",
+    )
+    tol = tolerance_for_entry(entry, q)
+    assert tol == pytest.approx(expected_tol)
+    # Boundary: expected + tol passes, expected + tol + 0.01 fails.
+    assert abs(0.0 + tol - 0.0) <= tol + 1e-9
+    assert abs(0.0 + tol + 0.01 - 0.0) > tol + 1e-9
+
+
+def test_gold_entries_do_not_collide_with_calibration():
+    """Gold answers must never hash-collide with the 25 calibration answers.
+
+    EXCEPTION: answers handled deterministically (Tier 1) -- empty, symbol-only,
+    or otherwise forced to zero -- never reach the LLM and never enter the cache,
+    so a collision between two such answers leaks nothing. They are skipped.
+    """
+    from gapi.normalize import normalize
+    from gapi.scoring import forced_zero_reason
+    entries = load_gold_dir(DEFAULT_GOLD_DIR)
+    questions = load_questions(DEFAULT_QUESTIONS_DIR)
+    for entry in entries:
+        q = questions[entry.question_id]
+        grader, hash_form = normalize(entry.answer_text, q)
+        if not hash_form or forced_zero_reason(q, grader) is not None:
+            continue
+        for cal in q.calibration:
+            cal_grader, cal_hash = normalize(cal.answer, q)
+            if not cal_hash or forced_zero_reason(q, cal_grader) is not None:
+                continue
+            assert hash_form != cal_hash, (
+                f"gold entry for {entry.question_id} hash-collides with a "
+                f"calibration answer: {entry.answer_text!r}"
+            )
+
+
+def test_split_filter_defaults_to_test():
+    """evaluate_gold() filters by split='test' by default."""
+    entries = load_gold_dir(DEFAULT_GOLD_DIR)
+    questions = load_questions(DEFAULT_QUESTIONS_DIR)
+    dev_entries = [e.model_copy(update={"split": "dev"}) for e in entries]
+    with pytest.raises(GoldSetError, match="split"):
+        evaluate_gold(
+            dev_entries,
+            questions,
+            threshold=0.97,
+            allow_synthetic=True,
+            split="test",
+        )
+    report = evaluate_gold(
+        dev_entries,
+        questions,
+        threshold=0.97,
+        allow_synthetic=True,
+        split="all",
+    )
+    assert report.passed is True

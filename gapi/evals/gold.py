@@ -289,10 +289,15 @@ def evaluate_gold(
     threshold: float = DEFAULT_THRESHOLD,
     allow_synthetic: bool = False,
     tolerance_by_type: dict[str, float] | None = None,
+    split: str | None = "test",
 ) -> GoldReport:
     """Evaluate gold entries through the real ``Pipeline``."""
     if not entries:
         raise GoldSetError("gold set is empty")
+    if split is not None and split != "all":
+        entries = [e for e in entries if e.split == split]
+        if not entries:
+            raise GoldSetError(f"no gold entries match split={split!r} (use --split all or --split dev)")
     if not 0.0 <= threshold <= 1.0:
         raise GoldSetError(f"threshold must be between 0.0 and 1.0, got {threshold}")
 
@@ -472,6 +477,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="allow passing on synthetic placeholder gold sets (CI plumbing only)",
     )
     parser.add_argument(
+        "--split", default="test",
+        help="gold split to evaluate: 'test' (default), 'dev', or 'all'",
+    )
+    parser.add_argument(
         "--json", action="store_true", dest="as_json",
         help="emit JSON report instead of ASCII table",
     )
@@ -485,6 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             questions,
             threshold=args.threshold,
             allow_synthetic=args.allow_synthetic,
+            split=args.split,
         )
     except (GoldSetError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

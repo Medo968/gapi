@@ -433,8 +433,11 @@ def main(argv=None, env=None) -> int:
     parser = argparse.ArgumentParser(
         prog="gapi.worker", description="GAPI grader worker (long-running loop, Phase 2)",
     )
-    parser.add_argument("--questions", required=True,
-                        help="question JSON file or a directory of *.json")
+    parser.add_argument("--questions", default=None,
+                        help="question JSON file or a directory of *.json "
+                             "(required unless --questions-from-store)")
+    parser.add_argument("--questions-from-store", action="store_true",
+                        help="load questions from the submission store instead of files")
     parser.add_argument("--once", action="store_true",
                         help="run one grading pass then exit (default: loop)")
     parser.add_argument("--log-level", default="INFO",
@@ -450,11 +453,18 @@ def main(argv=None, env=None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    try:
-        questions = load_questions(args.questions)
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    if not args.questions_from_store and args.questions is None:
+        print("ERROR: --questions or --questions-from-store is required", file=sys.stderr)
         return 2
+
+    if not args.questions_from_store:
+        try:
+            questions = load_questions(args.questions)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    else:
+        questions = None
 
     try:
         from .router import load_injection_words
@@ -477,6 +487,14 @@ def main(argv=None, env=None) -> int:
         settings.llm_concurrency, settings.llm_max_rps, settings.llm_max_tpm,
     )
     store = open_store(settings.store_path)
+    if args.questions_from_store:
+        try:
+            from .registration import load_questions_from_store
+            questions = load_questions_from_store(store)
+        except Exception as exc:
+            print(f"ERROR: cannot load questions from store: {exc}", file=sys.stderr)
+            store.close()
+            return 2
     try:
         acquire = getattr(store, "try_acquire_worker_lock", None)
         if acquire is not None and not acquire():

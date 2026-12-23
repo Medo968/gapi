@@ -75,7 +75,7 @@ def _decode_cursor(cursor):
     except Exception:
         raise HTTPException(status_code=400, detail="malformed cursor")
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, require_registered_questions=False, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -236,6 +236,7 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
         # H1: validate all items BEFORE the WAL and the store.
         valid = []
+        question_lookup: dict[str, bool] = {}
         for sub in batch.submissions:
             if metrics is not None:
                 metrics.inc("submissions_received")
@@ -243,9 +244,18 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
             if len(sub.answer) > effective_max_answer_chars:
                 rejected.append({"submission_id": client_id, "reason": "answer_too_long"})
                 continue
-            if known_question_ids is not None and sub.question_id not in known_question_ids:
-                rejected.append({"submission_id": client_id, "reason": "unknown_question"})
-                continue
+            if known_question_ids is not None:
+                if sub.question_id not in known_question_ids:
+                    rejected.append({"submission_id": client_id, "reason": "unknown_question"})
+                    continue
+            elif require_registered_questions and tenant_auth and hasattr(store, "get_question"):
+                cached = question_lookup.get(sub.question_id)
+                if cached is None:
+                    cached = store.get_question(tenant.tenant_id, sub.question_id) is not None
+                    question_lookup[sub.question_id] = cached
+                if not cached:
+                    rejected.append({"submission_id": client_id, "reason": "unknown_question"})
+                    continue
             ch = content_hash(sub.student_id, sub.question_id, sub.answer)
             valid.append((client_id, sub, ch))
         # H6a: batch WAL (one fsync)
@@ -373,5 +383,81 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         out = g.model_dump(mode="json")
         out["submission_id"] = submission_id
         return out
+
+    # ---- GAPISP v2.0 Task 4: exam box & question registration ----
+
+    @app.post("/v1/exams")
+    def create_exam(payload: dict, tenant: Tenant = Depends(_current_tenant)):
+        from ..registration import register_exam_box
+        try:
+            saved = register_exam_box(store, tenant.tenant_id, payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return saved.model_dump(mode="json")
+
+    @app.get("/v1/exams")
+    def list_exams(tenant: Tenant = Depends(_current_tenant)):
+        return {"exams": [c.model_dump(mode="json") for c in store.list_exam_boxes(tenant.tenant_id)]}
+
+    @app.get("/v1/exams/{exam_id}")
+    def get_exam(exam_id: str, tenant: Tenant = Depends(_current_tenant)):
+        cfg = store.get_exam_box(tenant.tenant_id, exam_id)
+        if cfg is None:
+            raise HTTPException(status_code=404, detail="exam box not found")
+        return cfg.model_dump(mode="json")
+
+    @app.patch("/v1/exams/{exam_id}")
+    def patch_exam(exam_id: str, payload: dict, tenant: Tenant = Depends(_current_tenant)):
+        from ..registration import update_exam_box
+        try:
+            saved = update_exam_box(store, tenant.tenant_id, exam_id, payload)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="exam box not found")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return saved.model_dump(mode="json")
+
+    @app.post("/v1/questions")
+    def create_question(payload: dict, tenant: Tenant = Depends(_current_tenant)):
+        from ..registration import register_question, RubricVersionRequired
+        from ..schema import Question as _Question
+        try:
+            q = _Question.model_validate(payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        try:
+            saved = register_question(store, tenant.tenant_id, q)
+        except RubricVersionRequired as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return saved.model_dump(mode="json")
+
+    @app.get("/v1/questions")
+    def list_questions_route(exam_id: str | None = None, tenant: Tenant = Depends(_current_tenant)):
+        return {"questions": [
+            q.model_dump(mode="json")
+            for q in store.list_questions(tenant_id=tenant.tenant_id, exam_id=exam_id)
+        ]}
+
+    @app.get("/v1/questions/{question_id}")
+    def get_question_route(question_id: str, tenant: Tenant = Depends(_current_tenant)):
+        q = store.get_question(tenant.tenant_id, question_id)
+        if q is None:
+            raise HTTPException(status_code=404, detail="question not found")
+        return q.model_dump(mode="json")
+
+    @app.post("/v1/questions/{question_id}/calibration")
+    def replace_calibration_route(question_id: str, payload: dict, tenant: Tenant = Depends(_current_tenant)):
+        from ..registration import replace_calibration
+        if "calibration" not in payload:
+            raise HTTPException(status_code=400, detail="calibration field required")
+        try:
+            saved = replace_calibration(store, tenant.tenant_id, question_id, payload["calibration"])
+        except KeyError:
+            raise HTTPException(status_code=404, detail="question not found")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return saved.model_dump(mode="json")
 
     return app

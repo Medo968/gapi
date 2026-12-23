@@ -161,6 +161,23 @@ def _migration_8_sqlite(cur) -> None:
     )
 
 
+def _migration_9_sqlite(cur) -> None:
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS questions ("
+        "tenant_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "rubric_version TEXT NOT NULL, "
+        "question_json TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "PRIMARY KEY (tenant_id, question_id))"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_questions_tenant_exam "
+        "ON questions(tenant_id, exam_id)"
+    )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -170,6 +187,7 @@ MIGRATIONS = (
     (6, _migration_6_sqlite),
     (7, _migration_7_sqlite),
     (8, _migration_8_sqlite),
+    (9, _migration_9_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -570,6 +588,31 @@ class InMemorySubmissionStore:
         if tenant_id is not None:
             items = [c for c in items if c.tenant_id == tenant_id]
         items.sort(key=lambda c: (c.tenant_id, c.exam_id))
+        return items
+
+    # ---- GAPISP v2.0 Task 4: questions registry ----
+    def save_question(self, tenant_id: str, question):
+        from .schema import Question as _Q
+        if not isinstance(question, _Q):
+            question = _Q.model_validate(question)
+        if not hasattr(self, "_questions"):
+            self._questions = {}
+        self._questions[(tenant_id, question.question_id)] = question
+        return question
+
+    def get_question(self, tenant_id: str, question_id: str):
+        return getattr(self, "_questions", {}).get((tenant_id, question_id))
+
+    def list_questions(self, tenant_id: str | None = None, exam_id: str | None = None):
+        d = getattr(self, "_questions", {})
+        items = []
+        for (tid, _qid), q in d.items():
+            if tenant_id is not None and tid != tenant_id:
+                continue
+            if exam_id is not None and q.exam_id != exam_id:
+                continue
+            items.append(q)
+        items.sort(key=lambda q: q.question_id)
         return items
 
 # ------------------------------------------------------------- sqlite ----
@@ -1087,6 +1130,50 @@ class SqliteStore:
             data["updated_at"] = updated_at
             out.append(ExamBoxConfig.model_validate(data))
         return out
+
+    # ---- GAPISP v2.0 Task 4: questions registry ----
+    def save_question(self, tenant_id: str, question):
+        from .schema import Question as _Q
+        if not isinstance(question, _Q):
+            question = _Q.model_validate(question)
+        self.conn.execute(
+            "INSERT INTO questions (tenant_id, question_id, exam_id, rubric_version, question_json, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(tenant_id, question_id) DO UPDATE SET "
+            "exam_id = excluded.exam_id, "
+            "rubric_version = excluded.rubric_version, "
+            "question_json = excluded.question_json, "
+            "updated_at = CURRENT_TIMESTAMP",
+            (tenant_id, question.question_id, question.exam_id,
+             question.rubric_version,
+             json.dumps(question.model_dump(mode="json"), ensure_ascii=False)),
+        )
+        self.conn.commit()
+        return question
+
+    def get_question(self, tenant_id: str, question_id: str):
+        from .schema import Question as _Q
+        row = self.conn.execute(
+            "SELECT question_json FROM questions WHERE tenant_id = ? AND question_id = ?",
+            (tenant_id, question_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return _Q.model_validate(json.loads(row[0]))
+
+    def list_questions(self, tenant_id: str | None = None, exam_id: str | None = None):
+        from .schema import Question as _Q
+        sql = "SELECT question_json FROM questions WHERE 1=1"
+        params = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if exam_id is not None:
+            sql += " AND exam_id = ?"
+            params.append(exam_id)
+        sql += " ORDER BY question_id"
+        rows = self.conn.execute(sql, params).fetchall()
+        return [_Q.model_validate(json.loads(r[0])) for r in rows]
 
 # -------------------------------------------------- factory (P2-17) ------
 

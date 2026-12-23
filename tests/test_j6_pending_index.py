@@ -25,7 +25,7 @@ def test_sqlite_migration7_idempotent_and_helpers(tmp_path):
     store = _setup(tmp_path)
     versions = {r[0] for r in store.conn.execute("SELECT version FROM schema_migrations")}
     assert 7 in versions
-    assert max(v for v, _ in MIGRATIONS) == 7
+    assert max(v for v, _ in MIGRATIONS) >= 7
     idx = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert "idx_submissions_pending" in idx
     assert "idx_submissions_q_status" in idx, "old index must be kept"
