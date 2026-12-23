@@ -322,7 +322,12 @@ class PgStore:
     def _check_usage(self, tenant_id, day, answer_chars, max_answers, max_chars):
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT answers, chars FROM tenant_usage WHERE tenant_id = %s AND day = %s",
+                "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, 0, 0) "
+                "ON CONFLICT (tenant_id, day) DO NOTHING",
+                (tenant_id, day)
+            )
+            cur.execute(
+                "SELECT answers, chars FROM tenant_usage WHERE tenant_id = %s AND day = %s FOR UPDATE",
                 (tenant_id, day)
             )
             row = cur.fetchone()
@@ -345,18 +350,57 @@ class PgStore:
     def enqueue_many_checked(self, items):
         results = []
         pending_usage: dict[tuple[str, str], list[int]] = {}
+        
+        tenant_days_with_limits = set()
+        parsed_items = []
+        for item in items:
+            if len(item) == 3:
+                sub, tid, ch = item
+                day = None; answer_chars = 0; max_answers = None; max_chars = None
+            else:
+                sub, tid, ch, day, answer_chars, max_answers, max_chars = item
+            parsed_items.append((sub, tid, ch, day, answer_chars, max_answers, max_chars))
+            if day is not None and (max_answers is not None or max_chars is not None):
+                tenant_days_with_limits.add((tid, day))
+        
         try:
-            for item in items:
-                if len(item) == 3:
-                    sub, tid, ch = item
-                    day = None; answer_chars = 0; max_answers = None; max_chars = None
-                else:
-                    sub, tid, ch, day, answer_chars, max_answers, max_chars = item
+            with self.conn.cursor() as cur:
+                for (tid, day) in sorted(tenant_days_with_limits):
+                    cur.execute(
+                        "INSERT INTO tenant_usage (tenant_id, day, answers, chars) VALUES (%s, %s, 0, 0) "
+                        "ON CONFLICT (tenant_id, day) DO NOTHING",
+                        (tid, day)
+                    )
+                locked_usage = {}
+                for (tid, day) in sorted(tenant_days_with_limits):
+                    cur.execute(
+                        "SELECT answers, chars FROM tenant_usage WHERE tenant_id = %s AND day = %s FOR UPDATE",
+                        (tid, day)
+                    )
+                    row = cur.fetchone()
+                    locked_usage[(tid, day)] = [row[0], row[1]] if row else [0, 0]
+                    
+            for sub, tid, ch, day, answer_chars, max_answers, max_chars in parsed_items:
+                limit_reached = False
                 if day is not None and (max_answers is not None or max_chars is not None):
-                    if not self._submission_exists(sub.submission_id):
-                        if self._check_usage(tid, day, answer_chars, max_answers, max_chars):
-                            results.append("daily_limit")
-                            continue
+                    with self.conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM submissions WHERE submission_id = %s", (sub.submission_id,))
+                        exists = cur.fetchone() is not None
+                    if not exists:
+                        if (tid, day) in locked_usage:
+                            used_a, used_c = locked_usage[(tid, day)]
+                        else:
+                            used_a, used_c = 0, 0
+                            
+                        if (max_answers is not None and used_a >= max_answers) or (
+                            max_chars is not None and used_c + answer_chars > max_chars
+                        ):
+                            limit_reached = True
+                            
+                if limit_reached:
+                    results.append("daily_limit")
+                    continue
+                    
                 with self.conn.cursor() as cur:
                     cur.execute(
                         "INSERT INTO submissions (submission_id, student_id, question_id, answer, tenant_id, content_hash) "
@@ -364,8 +408,12 @@ class PgStore:
                         (sub.submission_id, sub.student_id, sub.question_id, sub.answer, tid, ch),
                     )
                     n = cur.rowcount
+                    
                 if n == 1:
                     results.append("accepted")
+                    if day is not None and (tid, day) in locked_usage:
+                        locked_usage[(tid, day)][0] += 1
+                        locked_usage[(tid, day)][1] += answer_chars
                     if day is not None:
                         acc = pending_usage.setdefault((tid, day), [0, 0])
                         acc[0] += 1
@@ -382,6 +430,7 @@ class PgStore:
                         results.append("duplicate")
                     else:
                         results.append("conflict")
+                        
             for (tid, day), (da, dc) in pending_usage.items():
                 with self.conn.cursor() as cur:
                     cur.execute(
