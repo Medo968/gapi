@@ -119,7 +119,6 @@ class Pipeline:
             self.pass_state = _Dummy()
         
         self._consecutive_failures = 0
-        self._had_success_in_grade = False
 
     # -- helpers -------------------------------------------------------------
     def _key(self, hash_form: str) -> str:
@@ -215,8 +214,7 @@ class Pipeline:
         self.pass_state.consecutive_failures += 1
         self._consecutive_failures = self.pass_state.consecutive_failures
         if (self.config.breaker_fails > 0
-                and self.pass_state.consecutive_failures >= self.config.breaker_fails
-                and not self._had_success_in_grade):
+                and self.pass_state.consecutive_failures >= self.config.breaker_fails):
             # R1: record the batch that tripped the breaker as transient so the
             # worker can count it, then signal the breaker trip.
             for key, grader, _ in items:
@@ -246,7 +244,6 @@ class Pipeline:
         self.pass_state.consecutive_failures = 0
         self._consecutive_failures = 0
         self.pass_state.had_success = True
-        self._had_success_in_grade = True
         if reply.truncated:
             if attempt == 1:
                 self.retry_calls += 1
@@ -426,7 +423,6 @@ class Pipeline:
             self.pass_state = _Dummy()
         
         self._consecutive_failures = 0
-        self._had_success_in_grade = False
         self._breaker_tripped = False
 
         seen_ids: set[str] = set()
