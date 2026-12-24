@@ -39,3 +39,10 @@ run-output/
 *.txt
 
 *.db
+
+out/
+gapi.egg-info/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
