@@ -195,3 +195,25 @@ Optional cleanup to reclaim space during an upgrade (the cache is a hot-path
 optimisation and rebuilds naturally):
 
     DELETE FROM cache_entries;
+
+## Admin plane (GAPISP v2.0 Task 6A)
+
+- New env var: `GAPI_ADMIN_TOKEN`.
+- All admin routes live under `/admin/*` and require the header
+  `X-Admin-Token: <token>` (checked via `hmac.compare_digest`).
+- If `GAPI_ADMIN_TOKEN` is unset, every `/admin/*` route returns `503`
+  (`{"detail": "admin disabled"}`). Tenant HMAC credentials never grant admin
+  access.
+- MFA and VPN enforcement belong at the deployment/network layer, not in
+  application code. Treat `X-Admin-Token` as a first line of defense; the
+  private network / VPN / MFA layer is primary.
+- Migration 11 adds three tables on both SQLite and Postgres: `system_state`
+  (persistent `global_paused` switch), `admin_audit_log` (append-only audit
+  trail for admin/config/override mutations), and `provider_health` (updated on
+  worker breaker open/closed transitions).
+- Persistent global pause (`POST /admin/pause` with `scope="global"`) returns
+  `503` on `POST /v1/submissions` and raises `Paused` in `worker.run_once`.
+  The file-based `GAPI_PAUSE_FILE` mechanism remains active alongside it.
+- Per-exam-box pause (`POST /admin/pause` with `scope="exam"`) rejects matching
+  submissions with `rejected[].reason == "exam_paused"` and causes the worker
+  to skip that exam box's questions. Per-tenant pause continues to return `403`.

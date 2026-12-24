@@ -23,7 +23,19 @@ def register_exam_box(store, tenant_id: str, payload: dict) -> ExamBoxConfig:
     data.pop("updated_at", None)
     data["tenant_id"] = tenant_id
     cfg = ExamBoxConfig.model_validate(data)
-    return store.upsert_exam_box(cfg)
+    existing = store.get_exam_box(tenant_id, cfg.exam_id) if hasattr(store, "get_exam_box") else None
+    saved = store.upsert_exam_box(cfg)
+    if hasattr(store, "append_audit_entry"):
+        store.append_audit_entry(
+            actor=f"tenant:{tenant_id}",
+            action="exam_box.upsert_tenant",
+            target_type="exam_box",
+            target_id=f"{tenant_id}/{saved.exam_id}",
+            tenant_id=tenant_id,
+            before=existing.model_dump(mode="json") if existing is not None else None,
+            after=saved.model_dump(mode="json"),
+        )
+    return saved
 
 
 def update_exam_box(store, tenant_id: str, exam_id: str, payload: dict) -> ExamBoxConfig:
@@ -52,7 +64,23 @@ def register_question(store, tenant_id: str, question: Question) -> Question:
                 f"rubric_version is still {question.rubric_version!r}; "
                 f"bump rubric_version to publish the change"
             )
-    return store.save_question(tenant_id, question)
+    saved = store.save_question(tenant_id, question)
+    if hasattr(store, "append_audit_entry"):
+        store.append_audit_entry(
+            actor=f"tenant:{tenant_id}",
+            action="question.upsert",
+            target_type="question",
+            target_id=f"{tenant_id}/{saved.question_id}",
+            tenant_id=tenant_id,
+            before={"rubric_version": existing.rubric_version} if existing is not None else None,
+            after={
+                "rubric_version": saved.rubric_version,
+                "question_id": saved.question_id,
+                "exam_id": saved.exam_id,
+                "items_count": len(saved.items),
+            },
+        )
+    return saved
 
 
 def replace_calibration(store, tenant_id: str, question_id: str, calibration) -> Question:

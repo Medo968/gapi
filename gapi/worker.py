@@ -180,8 +180,16 @@ def run_once(
         else:
             logger.warning("worker: store ping failed; no reconnect support")
 
+    if hasattr(store, "is_global_paused") and store.is_global_paused():
+        raise Paused("global pause")
+
     active_cache = cache if cache is not None else open_cache(store)
     paused = list(store.paused_tenants()) if hasattr(store, "paused_tenants") else []
+    paused_exam_boxes: set[tuple[str, str]] = (
+        {(eb.tenant_id, eb.exam_id) for eb in store.list_exam_boxes() if eb.is_paused}
+        if hasattr(store, "list_exam_boxes")
+        else set()
+    )
     buffer = GradeBuffer(store, flush_every)
     buffer.on_flush = lambda tids: _emit_webhook_events(store, tids, paused)
     pause_logged = False
@@ -258,6 +266,12 @@ def run_once(
 
     for qid in sorted(questions):
         question = questions[qid]
+        if (getattr(question, "tenant_id", "default"), question.exam_id) in paused_exam_boxes:
+            logger.info(
+                "worker: exam box %s/%s is paused; skipping question %s",
+                getattr(question, "tenant_id", "default"), question.exam_id, qid,
+            )
+            continue
         eb = None
         if settings is not None and hasattr(store, "get_exam_box"):
             eb = store.get_exam_box(getattr(question, "tenant_id", "default"), question.exam_id)
@@ -339,6 +353,14 @@ def run_once(
                                 "worker: provider outage (%s); canary failed, stopping pass",
                                 exc,
                             )
+                            # Multi-provider worker health is a follow-up if exam boxes override providers.
+                            if hasattr(store, "upsert_provider_health"):
+                                store.upsert_provider_health(
+                                    provider=provider,
+                                    breaker_state="open",
+                                    consecutive_failures=pass_state.consecutive_failures,
+                                    last_error_message=str(exc),
+                                )
                             if transient:
                                 all_transient.extend(transient)
                             _bump_and_flush_exhausted()
@@ -346,6 +368,13 @@ def run_once(
                                             graded=buffer.total, outage=True)
                         # Canary succeeded: provider is up. Reset consecutive failures
                         # and continue the page with the breaker still on.
+                        # Multi-provider worker health is a follow-up if exam boxes override providers.
+                        if hasattr(store, "upsert_provider_health"):
+                            store.upsert_provider_health(
+                                provider=provider,
+                                breaker_state="closed",
+                                consecutive_failures=0,
+                            )
                         pass_state.consecutive_failures = 0
                         pass_state.had_success = True
                         remaining = [sub for sub in remaining if sub.submission_id not in handled_ids]

@@ -21,13 +21,46 @@ SYNTHETIC test data only (rule 9).
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
 
 from .schema import Grade, Submission
 from dataclasses import replace
 
 from .tenants import Tenant, tenant_from_row, _UNSET
+
+_AUDIT_LOG_MEMORY_CAP = 10_000
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_ts_utc(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _percentile_95(samples: list[float]) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    idx = max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))
+    return float(ordered[idx])
 
 
 # -------------------------------------------------------------- schema ----
@@ -219,6 +252,44 @@ def _migration_10_sqlite(cur) -> None:
     )
 
 
+def _migration_11_sqlite(cur) -> None:
+    """Task 6A: system_state, admin_audit_log, and provider_health tables."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS system_state ("
+        "key TEXT PRIMARY KEY, "
+        "value TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    cur.execute(
+        "INSERT OR IGNORE INTO system_state (key, value) VALUES ('global_paused', 'false')"
+    )
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS admin_audit_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "actor TEXT NOT NULL, "
+        "action TEXT NOT NULL, "
+        "target_type TEXT NOT NULL, "
+        "target_id TEXT NOT NULL, "
+        "tenant_id TEXT, "
+        "before_json TEXT, "
+        "after_json TEXT, "
+        "notes TEXT, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_log(created_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_tenant ON admin_audit_log(tenant_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON admin_audit_log(action)")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS provider_health ("
+        "provider TEXT PRIMARY KEY, "
+        "breaker_state TEXT NOT NULL DEFAULT 'closed', "
+        "consecutive_failures INTEGER NOT NULL DEFAULT 0, "
+        "last_error_at TEXT, "
+        "last_error_message TEXT, "
+        "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -230,6 +301,7 @@ MIGRATIONS = (
     (8, _migration_8_sqlite),
     (9, _migration_9_sqlite),
     (10, _migration_10_sqlite),
+    (11, _migration_11_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -295,6 +367,21 @@ class SubmissionStore(Protocol):
     def get_grade(self, submission_id: str) -> Grade | None: ...
     def get_status(self, submission_id: str) -> str | None: ...
     def ping(self) -> bool: ...
+    def is_global_paused(self) -> bool: ...
+    def set_global_paused(self, paused: bool) -> None: ...
+    def get_system_state(self, key: str) -> str | None: ...
+    def append_audit_entry(self, *, actor: str, action: str, target_type: str, target_id: str,
+                           tenant_id: str | None = None, before: dict | None = None,
+                           after: dict | None = None, notes: str | None = None) -> int: ...
+    def list_audit_entries(self, *, tenant_id: str | None = None, action: str | None = None,
+                           target_type: str | None = None, since: str | None = None,
+                           limit: int = 100, after_id: int | None = None) -> list[dict]: ...
+    def upsert_provider_health(self, provider: str, *, breaker_state: str,
+                               consecutive_failures: int,
+                               last_error_message: str | None = None) -> None: ...
+    def get_provider_health(self, provider: str | None = None) -> list[dict]: ...
+    def queue_health_summary(self, now_iso: str | None = None) -> dict: ...
+    def delete_exam_box(self, tenant_id: str, exam_id: str) -> bool: ...
 
 
 # --------------------------------------------------------- in memory ----
@@ -316,16 +403,23 @@ class InMemorySubmissionStore:
         self._next_id = 1
         self._attempts: dict[str, int] = {}
         self._graded_at: dict[str, int] = {}
+        self._graded_at_iso: dict[str, str] = {}
+        self._received_at: dict[str, str] = {}
         self._grade_seq = 0
         self._webhook_url: dict[str, str] = {}
         self._outbox: list = []
         self._outbox_seq = 0
+        self._system_state: dict[str, str] = {"global_paused": "false"}
+        self._audit_log: list[dict] = []
+        self._audit_seq: int = 0
+        self._provider_health: dict[str, dict] = {}
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
             return False
         self._submissions[submission.submission_id] = submission
         self._status[submission.submission_id] = "pending"
+        self._received_at[submission.submission_id] = _utc_now_iso()
         self._rowid[submission.submission_id] = self._next_id
         self._next_id += 1
         return True
@@ -351,6 +445,7 @@ class InMemorySubmissionStore:
         self._status[sid] = "pending"
         self._tenant[sid] = tenant_id
         self._hash[sid] = content_hash
+        self._received_at[sid] = _utc_now_iso()
         self._rowid[sid] = self._next_id
         self._next_id += 1
         return "accepted"
@@ -434,6 +529,7 @@ class InMemorySubmissionStore:
         self._grades[grade.submission_id] = grade
         self._status[grade.submission_id] = grade.status
         self._graded_at[grade.submission_id] = self._grade_seq
+        self._graded_at_iso[grade.submission_id] = _utc_now_iso()
         self._grade_seq += 1
 
     def get_grade(self, submission_id: str) -> Grade | None:
@@ -536,10 +632,12 @@ class InMemorySubmissionStore:
                    if self._status.get(sid) == "pending" and sub.question_id == question_id)
 
     def save_grades(self, grades):
+        now_iso = _utc_now_iso()
         for g in grades:
             self._grades[g.submission_id] = g
             self._status[g.submission_id] = g.status
             self._graded_at[g.submission_id] = self._grade_seq
+            self._graded_at_iso[g.submission_id] = now_iso
             self._grade_seq += 1
 
     def bump_attempts(self, submission_ids):
@@ -634,6 +732,13 @@ class InMemorySubmissionStore:
             items = [c for c in items if c.tenant_id == tenant_id]
         items.sort(key=lambda c: (c.tenant_id, c.exam_id))
         return items
+
+    def delete_exam_box(self, tenant_id: str, exam_id: str) -> bool:
+        d = getattr(self, "_exam_boxes", None)
+        if not d or (tenant_id, exam_id) not in d:
+            return False
+        del d[(tenant_id, exam_id)]
+        return True
 
     # ---- GAPISP v2.0 Task 4: questions registry ----
     def save_question(self, tenant_id: str, question):
@@ -754,6 +859,138 @@ class InMemorySubmissionStore:
             })
             count += 1
         return count
+
+    # ------------------------------------------------- Task 6A: admin ----
+    def get_system_state(self, key: str) -> str | None:
+        return self._system_state.get(key)
+
+    def is_global_paused(self) -> bool:
+        return self._system_state.get("global_paused", "false").lower() == "true"
+
+    def set_global_paused(self, paused: bool) -> None:
+        self._system_state["global_paused"] = "true" if paused else "false"
+
+    def append_audit_entry(self, *, actor: str, action: str, target_type: str, target_id: str,
+                           tenant_id: str | None = None, before: dict | None = None,
+                           after: dict | None = None, notes: str | None = None) -> int:
+        self._audit_seq += 1
+        entry = {
+            "id": self._audit_seq,
+            "actor": actor,
+            "action": action,
+            "target_type": target_type,
+            "target_id": target_id,
+            "tenant_id": tenant_id,
+            "before": before,
+            "after": after,
+            "notes": notes,
+            "created_at": _utc_now_iso(),
+        }
+        self._audit_log.append(entry)
+        if len(self._audit_log) > _AUDIT_LOG_MEMORY_CAP:
+            del self._audit_log[: len(self._audit_log) - _AUDIT_LOG_MEMORY_CAP]
+        return entry["id"]
+
+    def list_audit_entries(self, *, tenant_id: str | None = None, action: str | None = None,
+                           target_type: str | None = None, since: str | None = None,
+                           limit: int = 100, after_id: int | None = None) -> list[dict]:
+        since_dt = _parse_ts_utc(since) if since else None
+        out = []
+        for entry in reversed(self._audit_log):
+            if tenant_id is not None and entry["tenant_id"] != tenant_id:
+                continue
+            if action is not None and entry["action"] != action:
+                continue
+            if target_type is not None and entry["target_type"] != target_type:
+                continue
+            if after_id is not None and entry["id"] >= after_id:
+                continue
+            if since_dt is not None:
+                cdt = _parse_ts_utc(entry["created_at"])
+                if cdt is None or cdt < since_dt:
+                    continue
+            out.append(dict(entry))
+            if len(out) >= limit:
+                break
+        return out
+
+    def upsert_provider_health(self, provider: str, *, breaker_state: str,
+                               consecutive_failures: int,
+                               last_error_message: str | None = None) -> None:
+        now_iso = _utc_now_iso()
+        existing = self._provider_health.get(provider)
+        is_error = (breaker_state == "open") or (last_error_message is not None)
+        last_error_at = now_iso if is_error else (existing["last_error_at"] if existing else None)
+        err_msg = last_error_message if last_error_message is not None else (
+            existing["last_error_message"] if existing else None
+        )
+        self._provider_health[provider] = {
+            "provider": provider,
+            "breaker_state": breaker_state,
+            "consecutive_failures": int(consecutive_failures),
+            "last_error_at": last_error_at,
+            "last_error_message": err_msg,
+            "updated_at": now_iso,
+        }
+
+    def get_provider_health(self, provider: str | None = None) -> list[dict]:
+        if provider is not None:
+            row = self._provider_health.get(provider)
+            return [dict(row)] if row is not None else []
+        return [dict(self._provider_health[k]) for k in sorted(self._provider_health)]
+
+    def queue_health_summary(self, now_iso: str | None = None) -> dict:
+        now_dt = _parse_ts_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        cutoff_1m = now_dt - timedelta(seconds=60)
+        cutoff_1h = now_dt - timedelta(hours=1)
+
+        pending_by_q: dict[str, int] = {}
+        pending_by_t: dict[str, int] = {}
+        pending_total = 0
+        recent_1m = 0
+
+        for sid, sub in self._submissions.items():
+            if self._status.get(sid) == "pending":
+                pending_total += 1
+                pending_by_q[sub.question_id] = pending_by_q.get(sub.question_id, 0) + 1
+                tid = self._tenant.get(sid, "default")
+                pending_by_t[tid] = pending_by_t.get(tid, 0) + 1
+            rec_dt = _parse_ts_utc(self._received_at.get(sid))
+            if rec_dt is not None and rec_dt >= cutoff_1m:
+                recent_1m += 1
+
+        graded_total = len(self._grades)
+        review_total = 0
+        graded_by_tier = {"0": 0, "1": 0, "2": 0, "3": 0}
+        latencies: list[float] = []
+
+        for sid, g in self._grades.items():
+            if g.status == "review":
+                review_total += 1
+            tk = str(g.tier)
+            if tk in graded_by_tier:
+                graded_by_tier[tk] += 1
+            g_dt = _parse_ts_utc(self._graded_at_iso.get(sid))
+            r_dt = _parse_ts_utc(self._received_at.get(sid))
+            if g_dt is not None and r_dt is not None and g_dt >= cutoff_1h:
+                latencies.append(max(0.0, (g_dt - r_dt).total_seconds()))
+
+        return {
+            "pending_total": pending_total,
+            "graded_total": graded_total,
+            "review_total": review_total,
+            "pending_by_question": [
+                {"question_id": qid, "count": cnt}
+                for qid, cnt in sorted(pending_by_q.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
+            "pending_by_tenant": [
+                {"tenant_id": tid, "count": cnt}
+                for tid, cnt in sorted(pending_by_t.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
+            "graded_by_tier": graded_by_tier,
+            "submissions_per_sec_1m": recent_1m / 60.0,
+            "p95_latency_seconds_1h": _percentile_95(latencies),
+        }
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -1271,6 +1508,14 @@ class SqliteStore:
             out.append(ExamBoxConfig.model_validate(data))
         return out
 
+    def delete_exam_box(self, tenant_id: str, exam_id: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM exam_boxes WHERE tenant_id = ? AND exam_id = ?",
+            (tenant_id, exam_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     # ---- GAPISP v2.0 Task 4: questions registry ----
     def save_question(self, tenant_id: str, question):
         from .schema import Question as _Q
@@ -1466,6 +1711,194 @@ class SqliteStore:
         )
         self.conn.commit()
         return cur.rowcount
+
+    # ------------------------------------------------- Task 6A: admin ----
+    def get_system_state(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def is_global_paused(self) -> bool:
+        val = self.get_system_state("global_paused")
+        return val is not None and val.lower() == "true"
+
+    def set_global_paused(self, paused: bool) -> None:
+        now_iso = _utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES ('global_paused', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("true" if paused else "false", now_iso),
+        )
+        self.conn.commit()
+
+    def append_audit_entry(self, *, actor: str, action: str, target_type: str, target_id: str,
+                           tenant_id: str | None = None, before: dict | None = None,
+                           after: dict | None = None, notes: str | None = None) -> int:
+        now_iso = _utc_now_iso()
+        cur = self.conn.execute(
+            "INSERT INTO admin_audit_log "
+            "(actor, action, target_type, target_id, tenant_id, before_json, after_json, notes, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                actor, action, target_type, target_id, tenant_id,
+                json.dumps(before, ensure_ascii=False) if before is not None else None,
+                json.dumps(after, ensure_ascii=False) if after is not None else None,
+                notes, now_iso,
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_audit_entries(self, *, tenant_id: str | None = None, action: str | None = None,
+                           target_type: str | None = None, since: str | None = None,
+                           limit: int = 100, after_id: int | None = None) -> list[dict]:
+        sql = (
+            "SELECT id, actor, action, target_type, target_id, tenant_id, "
+            "before_json, after_json, notes, created_at FROM admin_audit_log WHERE 1=1"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if action is not None:
+            sql += " AND action = ?"
+            params.append(action)
+        if target_type is not None:
+            sql += " AND target_type = ?"
+            params.append(target_type)
+        if after_id is not None:
+            sql += " AND id < ?"
+            params.append(int(after_id))
+        sql += " ORDER BY id DESC"
+        since_dt = _parse_ts_utc(since) if since else None
+        if since_dt is None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            if since_dt is not None:
+                cdt = _parse_ts_utc(r[9])
+                if cdt is None or cdt < since_dt:
+                    continue
+            out.append({
+                "id": r[0],
+                "actor": r[1],
+                "action": r[2],
+                "target_type": r[3],
+                "target_id": r[4],
+                "tenant_id": r[5],
+                "before": json.loads(r[6]) if r[6] is not None else None,
+                "after": json.loads(r[7]) if r[7] is not None else None,
+                "notes": r[8],
+                "created_at": r[9],
+            })
+            if len(out) >= limit:
+                break
+        return out
+
+    def upsert_provider_health(self, provider: str, *, breaker_state: str,
+                               consecutive_failures: int,
+                               last_error_message: str | None = None) -> None:
+        now_iso = _utc_now_iso()
+        is_error = (breaker_state == "open") or (last_error_message is not None)
+        err_at = now_iso if is_error else None
+        self.conn.execute(
+            "INSERT INTO provider_health "
+            "(provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(provider) DO UPDATE SET "
+            "breaker_state = excluded.breaker_state, "
+            "consecutive_failures = excluded.consecutive_failures, "
+            "last_error_at = COALESCE(excluded.last_error_at, provider_health.last_error_at), "
+            "last_error_message = COALESCE(excluded.last_error_message, provider_health.last_error_message), "
+            "updated_at = excluded.updated_at",
+            (provider, breaker_state, int(consecutive_failures), err_at, last_error_message, now_iso),
+        )
+        self.conn.commit()
+
+    def get_provider_health(self, provider: str | None = None) -> list[dict]:
+        if provider is not None:
+            rows = self.conn.execute(
+                "SELECT provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at "
+                "FROM provider_health WHERE provider = ?",
+                (provider,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at "
+                "FROM provider_health ORDER BY provider ASC",
+            ).fetchall()
+        return [
+            {
+                "provider": r[0],
+                "breaker_state": r[1],
+                "consecutive_failures": r[2],
+                "last_error_at": r[3],
+                "last_error_message": r[4],
+                "updated_at": r[5],
+            }
+            for r in rows
+        ]
+
+    def queue_health_summary(self, now_iso: str | None = None) -> dict:
+        now_dt = _parse_ts_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        cutoff_1m = now_dt - timedelta(seconds=60)
+        cutoff_1h = now_dt - timedelta(hours=1)
+
+        pending_total = int(self.conn.execute(
+            "SELECT COUNT(*) FROM submissions WHERE status = 'pending'"
+        ).fetchone()[0])
+        graded_total = int(self.conn.execute("SELECT COUNT(*) FROM grades").fetchone()[0])
+        review_total = int(self.conn.execute(
+            "SELECT COUNT(*) FROM grades WHERE status = 'review'"
+        ).fetchone()[0])
+
+        pq_rows = self.conn.execute(
+            "SELECT question_id, COUNT(*) AS cnt FROM submissions "
+            "WHERE status = 'pending' GROUP BY question_id ORDER BY cnt DESC, question_id ASC"
+        ).fetchall()
+        pt_rows = self.conn.execute(
+            "SELECT tenant_id, COUNT(*) AS cnt FROM submissions "
+            "WHERE status = 'pending' GROUP BY tenant_id ORDER BY cnt DESC, tenant_id ASC"
+        ).fetchall()
+
+        tier_rows = self.conn.execute(
+            "SELECT tier, COUNT(*) FROM grades GROUP BY tier"
+        ).fetchall()
+        graded_by_tier = {"0": 0, "1": 0, "2": 0, "3": 0}
+        for t, cnt in tier_rows:
+            tk = str(t)
+            if tk in graded_by_tier:
+                graded_by_tier[tk] = int(cnt)
+
+        rec_rows = self.conn.execute("SELECT received_at FROM submissions").fetchall()
+        recent_1m = 0
+        for (ts,) in rec_rows:
+            dt = _parse_ts_utc(ts)
+            if dt is not None and dt >= cutoff_1m:
+                recent_1m += 1
+
+        lat_rows = self.conn.execute(
+            "SELECT g.graded_at, s.received_at "
+            "FROM grades g JOIN submissions s ON g.submission_id = s.submission_id"
+        ).fetchall()
+        latencies: list[float] = []
+        for g_ts, r_ts in lat_rows:
+            g_dt = _parse_ts_utc(g_ts)
+            r_dt = _parse_ts_utc(r_ts)
+            if g_dt is not None and r_dt is not None and g_dt >= cutoff_1h:
+                latencies.append(max(0.0, (g_dt - r_dt).total_seconds()))
+
+        return {
+            "pending_total": pending_total,
+            "graded_total": graded_total,
+            "review_total": review_total,
+            "pending_by_question": [{"question_id": r[0], "count": int(r[1])} for r in pq_rows],
+            "pending_by_tenant": [{"tenant_id": r[0], "count": int(r[1])} for r in pt_rows],
+            "graded_by_tier": graded_by_tier,
+            "submissions_per_sec_1m": recent_1m / 60.0,
+            "p95_latency_seconds_1h": _percentile_95(latencies),
+        }
 
 # -------------------------------------------------- factory (P2-17) ------
 

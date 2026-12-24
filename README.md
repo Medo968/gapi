@@ -87,3 +87,12 @@ Any PostgreSQL 14+ works. Start a server, create an empty database, then point
 
 Without `GAPI_TEST_PG_URL` the 12 Postgres tests are skipped and everything
 else runs on SQLite / in-memory stores.
+
+## Admin plane (GAPISP v2.0 Task 6A)
+
+Admin routes are exposed under `/admin/*` (exam boxes, pause switches, queue
+health, override monitoring/backfill, audit log, and provider health) and
+require `X-Admin-Token: <token>` matching `GAPI_ADMIN_TOKEN`. If
+`GAPI_ADMIN_TOKEN` is unset, all `/admin/*` endpoints return `503`. MFA/VPN is
+enforced at the deployment layer (see `deploy/README.md`). Migration 11 adds
+`system_state`, `admin_audit_log`, and `provider_health`.

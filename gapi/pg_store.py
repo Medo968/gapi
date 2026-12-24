@@ -190,6 +190,45 @@ def _migration_10_pg(cur) -> None:
     )
 
 
+def _migration_11_pg(cur) -> None:
+    """Task 6A: system_state, admin_audit_log, and provider_health tables."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS system_state ("
+        "key TEXT PRIMARY KEY, "
+        "value TEXT NOT NULL, "
+        "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+    cur.execute(
+        "INSERT INTO system_state (key, value) VALUES ('global_paused', 'false') "
+        "ON CONFLICT (key) DO NOTHING"
+    )
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS admin_audit_log ("
+        "id BIGSERIAL PRIMARY KEY, "
+        "actor TEXT NOT NULL, "
+        "action TEXT NOT NULL, "
+        "target_type TEXT NOT NULL, "
+        "target_id TEXT NOT NULL, "
+        "tenant_id TEXT, "
+        "before_json JSONB, "
+        "after_json JSONB, "
+        "notes TEXT, "
+        "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_log(created_at DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_tenant ON admin_audit_log(tenant_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON admin_audit_log(action)")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS provider_health ("
+        "provider TEXT PRIMARY KEY, "
+        "breaker_state TEXT NOT NULL DEFAULT 'closed', "
+        "consecutive_failures INTEGER NOT NULL DEFAULT 0, "
+        "last_error_at TIMESTAMPTZ, "
+        "last_error_message TEXT, "
+        "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -201,6 +240,7 @@ PG_MIGRATIONS = (
     (8, _migration_8_pg),
     (9, _migration_9_pg),
     (10, _migration_10_pg),
+    (11, _migration_11_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -975,6 +1015,16 @@ class PgStore:
             out.append(ExamBoxConfig.model_validate(data))
         return out
 
+    def delete_exam_box(self, tenant_id: str, exam_id: str) -> bool:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM exam_boxes WHERE tenant_id = %s AND exam_id = %s",
+                (tenant_id, exam_id),
+            )
+            deleted = cur.rowcount > 0
+        self.conn.commit()
+        return deleted
+
     # ---- GAPISP v2.0 Task 4: questions registry ----
     def save_question(self, tenant_id: str, question):
         from .schema import Question as _Q
@@ -1182,6 +1232,187 @@ class PgStore:
             count = cur.rowcount
         self.conn.commit()
         return count
+
+    # ------------------------------------------------- Task 6A: admin ----
+    def get_system_state(self, key: str) -> str | None:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT value FROM system_state WHERE key = %s", (key,))
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def is_global_paused(self) -> bool:
+        val = self.get_system_state("global_paused")
+        return val is not None and val.lower() == "true"
+
+    def set_global_paused(self, paused: bool) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO system_state (key, value, updated_at) VALUES ('global_paused', %s, NOW()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+                ("true" if paused else "false",),
+            )
+        self.conn.commit()
+
+    def append_audit_entry(self, *, actor: str, action: str, target_type: str, target_id: str,
+                           tenant_id: str | None = None, before: dict | None = None,
+                           after: dict | None = None, notes: str | None = None) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO admin_audit_log "
+                "(actor, action, target_type, target_id, tenant_id, before_json, after_json, notes) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (
+                    actor, action, target_type, target_id, tenant_id,
+                    Jsonb(before) if before is not None else None,
+                    Jsonb(after) if after is not None else None,
+                    notes,
+                ),
+            )
+            aid = cur.fetchone()[0]
+        self.conn.commit()
+        return int(aid)
+
+    def list_audit_entries(self, *, tenant_id: str | None = None, action: str | None = None,
+                           target_type: str | None = None, since: str | None = None,
+                           limit: int = 100, after_id: int | None = None) -> list[dict]:
+        sql = (
+            "SELECT id, actor, action, target_type, target_id, tenant_id, "
+            "before_json, after_json, notes, created_at FROM admin_audit_log WHERE TRUE"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant_id)
+        if action is not None:
+            sql += " AND action = %s"
+            params.append(action)
+        if target_type is not None:
+            sql += " AND target_type = %s"
+            params.append(target_type)
+        if since is not None:
+            sql += " AND created_at >= %s::timestamptz"
+            params.append(since)
+        if after_id is not None:
+            sql += " AND id < %s"
+            params.append(int(after_id))
+        sql += " ORDER BY id DESC LIMIT %s"
+        params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "actor": r[1],
+                "action": r[2],
+                "target_type": r[3],
+                "target_id": r[4],
+                "tenant_id": r[5],
+                "before": r[6],
+                "after": r[7],
+                "notes": r[8],
+                "created_at": r[9].isoformat() if hasattr(r[9], "isoformat") else str(r[9]),
+            }
+            for r in rows
+        ]
+
+    def upsert_provider_health(self, provider: str, *, breaker_state: str,
+                               consecutive_failures: int,
+                               last_error_message: str | None = None) -> None:
+        is_error = (breaker_state == "open") or (last_error_message is not None)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO provider_health "
+                "(provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at) "
+                "VALUES (%s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END, %s, NOW()) "
+                "ON CONFLICT (provider) DO UPDATE SET "
+                "breaker_state = EXCLUDED.breaker_state, "
+                "consecutive_failures = EXCLUDED.consecutive_failures, "
+                "last_error_at = COALESCE(EXCLUDED.last_error_at, provider_health.last_error_at), "
+                "last_error_message = COALESCE(EXCLUDED.last_error_message, provider_health.last_error_message), "
+                "updated_at = NOW()",
+                (provider, breaker_state, int(consecutive_failures), is_error, last_error_message),
+            )
+        self.conn.commit()
+
+    def get_provider_health(self, provider: str | None = None) -> list[dict]:
+        with self.conn.cursor() as cur:
+            if provider is not None:
+                cur.execute(
+                    "SELECT provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at "
+                    "FROM provider_health WHERE provider = %s",
+                    (provider,),
+                )
+            else:
+                cur.execute(
+                    "SELECT provider, breaker_state, consecutive_failures, last_error_at, last_error_message, updated_at "
+                    "FROM provider_health ORDER BY provider ASC",
+                )
+            rows = cur.fetchall()
+        return [
+            {
+                "provider": r[0],
+                "breaker_state": r[1],
+                "consecutive_failures": int(r[2]),
+                "last_error_at": r[3].isoformat() if hasattr(r[3], "isoformat") else (str(r[3]) if r[3] is not None else None),
+                "last_error_message": r[4],
+                "updated_at": r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5]),
+            }
+            for r in rows
+        ]
+
+    def queue_health_summary(self, now_iso: str | None = None) -> dict:
+        from datetime import datetime, timedelta, timezone
+        from .store import _parse_ts_utc, _percentile_95
+        now_dt = _parse_ts_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        cutoff_1m = now_dt - timedelta(seconds=60)
+        cutoff_1h = now_dt - timedelta(hours=1)
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM submissions WHERE status = 'pending'")
+            pending_total = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM grades")
+            graded_total = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM grades WHERE status = 'review'")
+            review_total = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT question_id, COUNT(*) AS cnt FROM submissions "
+                "WHERE status = 'pending' GROUP BY question_id ORDER BY cnt DESC, question_id ASC"
+            )
+            pq_rows = cur.fetchall()
+            cur.execute(
+                "SELECT tenant_id, COUNT(*) AS cnt FROM submissions "
+                "WHERE status = 'pending' GROUP BY tenant_id ORDER BY cnt DESC, tenant_id ASC"
+            )
+            pt_rows = cur.fetchall()
+            cur.execute("SELECT tier, COUNT(*) FROM grades GROUP BY tier")
+            tier_rows = cur.fetchall()
+            cur.execute(
+                "SELECT COUNT(*) FROM submissions WHERE received_at >= %s",
+                (cutoff_1m,),
+            )
+            recent_1m = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT EXTRACT(EPOCH FROM (g.graded_at - s.received_at)) "
+                "FROM grades g JOIN submissions s ON g.submission_id = s.submission_id "
+                "WHERE g.graded_at >= %s",
+                (cutoff_1h,),
+            )
+            latencies = [max(0.0, float(r[0])) for r in cur.fetchall() if r[0] is not None]
+        graded_by_tier = {"0": 0, "1": 0, "2": 0, "3": 0}
+        for t, cnt in tier_rows:
+            tk = str(t)
+            if tk in graded_by_tier:
+                graded_by_tier[tk] = int(cnt)
+        return {
+            "pending_total": pending_total,
+            "graded_total": graded_total,
+            "review_total": review_total,
+            "pending_by_question": [{"question_id": r[0], "count": int(r[1])} for r in pq_rows],
+            "pending_by_tenant": [{"tenant_id": r[0], "count": int(r[1])} for r in pt_rows],
+            "graded_by_tier": graded_by_tier,
+            "submissions_per_sec_1m": recent_1m / 60.0,
+            "p95_latency_seconds_1h": _percentile_95(latencies),
+        }
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

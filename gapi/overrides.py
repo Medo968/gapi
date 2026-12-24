@@ -65,7 +65,7 @@ def _now_iso() -> str:
 def apply_override(store, cache, question: Question, *, hash_form: str, item_ids,
                    teacher_id: str, reason: str, model: str, provider: str,
                    prompt_version: str, scope=None, trigger_backfill=True,
-                   chunk_size=1000) -> OverrideResult:
+                   chunk_size=1000, tenant_id: str | None = None) -> OverrideResult:
     """Apply a persistent teacher override.
 
     1. Validate teacher_id and reason.
@@ -78,6 +78,7 @@ def apply_override(store, cache, question: Question, *, hash_form: str, item_ids
     if not teacher_id or not reason:
         raise ValueError("a teacher override requires who (teacher_id) and why (reason)")
 
+    effective_tenant_id = tenant_id if tenant_id is not None else getattr(question, "tenant_id", "default")
     cache_key = question_cache_key(
         question, hash_form, model=model, provider=provider,
         prompt_version=prompt_version, scope=scope,
@@ -88,7 +89,7 @@ def apply_override(store, cache, question: Question, *, hash_form: str, item_ids
     now = _now_iso()
 
     record = {
-        "tenant_id": getattr(question, "tenant_id", "default"),
+        "tenant_id": effective_tenant_id,
         "exam_id": question.exam_id,
         "question_id": question.question_id,
         "rubric_version": question.rubric_version,
@@ -104,6 +105,21 @@ def apply_override(store, cache, question: Question, *, hash_form: str, item_ids
         "backfill_completed_at": None,
     }
     override_id = store.save_override(record)
+
+    if hasattr(store, "append_audit_entry"):
+        store.append_audit_entry(
+            actor=f"tenant:{effective_tenant_id}",
+            action="override.apply",
+            target_type="override",
+            target_id=str(override_id),
+            tenant_id=effective_tenant_id,
+            after={
+                "new_item_ids": list(ids),
+                "score": template.score,
+                "cache_key": cache_key,
+            },
+            notes=f"teacher_id={teacher_id} reason={reason}",
+        )
 
     cache_updated = False
     if cache is not None:

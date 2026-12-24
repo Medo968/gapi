@@ -75,7 +75,7 @@ def _decode_cursor(cursor):
     except Exception:
         raise HTTPException(status_code=400, detail="malformed cursor")
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, require_registered_questions=False, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, require_registered_questions=False, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None, admin_token: str | None = None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -208,6 +208,8 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
 
     @app.post("/v1/submissions", status_code=202)
     def submit(batch: SubmissionBatch, tenant: Tenant = Depends(_current_tenant)):
+        if hasattr(store, "is_global_paused") and store.is_global_paused():
+            raise HTTPException(status_code=503, detail="global pause")
         if tenant.paused:
             raise HTTPException(status_code=403, detail="tenant paused")
         if tenant_auth and tenant.rate_per_s is not None:
@@ -236,7 +238,8 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
         # H1: validate all items BEFORE the WAL and the store.
         valid = []
-        question_lookup: dict[str, bool] = {}
+        question_lookup: dict[str, object] = {}
+        exam_box_lookup: dict[str, object] = {}
         for sub in batch.submissions:
             if metrics is not None:
                 metrics.inc("submissions_received")
@@ -244,18 +247,33 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
             if len(sub.answer) > effective_max_answer_chars:
                 rejected.append({"submission_id": client_id, "reason": "answer_too_long"})
                 continue
+            q_obj = None
+            q_checked = False
             if known_question_ids is not None:
                 if sub.question_id not in known_question_ids:
                     rejected.append({"submission_id": client_id, "reason": "unknown_question"})
                     continue
             elif require_registered_questions and tenant_auth and hasattr(store, "get_question"):
-                cached = question_lookup.get(sub.question_id)
-                if cached is None:
-                    cached = store.get_question(tenant.tenant_id, sub.question_id) is not None
-                    question_lookup[sub.question_id] = cached
-                if not cached:
+                if sub.question_id not in question_lookup:
+                    question_lookup[sub.question_id] = store.get_question(tenant.tenant_id, sub.question_id)
+                q_obj = question_lookup[sub.question_id]
+                q_checked = True
+                if q_obj is None:
                     rejected.append({"submission_id": client_id, "reason": "unknown_question"})
                     continue
+            if hasattr(store, "get_question") and hasattr(store, "get_exam_box"):
+                if not q_checked:
+                    if sub.question_id not in question_lookup:
+                        question_lookup[sub.question_id] = store.get_question(tenant.tenant_id, sub.question_id)
+                    q_obj = question_lookup[sub.question_id]
+                if q_obj is not None:
+                    eid = q_obj.exam_id
+                    if eid not in exam_box_lookup:
+                        exam_box_lookup[eid] = store.get_exam_box(tenant.tenant_id, eid)
+                    eb = exam_box_lookup[eid]
+                    if eb is not None and eb.is_paused:
+                        rejected.append({"submission_id": client_id, "reason": "exam_paused"})
+                        continue
             ch = content_hash(sub.student_id, sub.question_id, sub.answer)
             valid.append((client_id, sub, ch))
         # H6a: batch WAL (one fsync)
@@ -459,5 +477,8 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return saved.model_dump(mode="json")
+
+    from .admin import create_admin_router
+    app.include_router(create_admin_router(store, admin_token=admin_token))
 
     return app
