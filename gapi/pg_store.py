@@ -229,6 +229,29 @@ def _migration_11_pg(cur) -> None:
     )
 
 
+def _migration_12_pg(cur) -> None:
+    """Task 8: durable queue claims and dead-letter table."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS queue_claims ("
+        "submission_id TEXT PRIMARY KEY, "
+        "worker_id TEXT NOT NULL, "
+        "claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "expires_at TIMESTAMPTZ NOT NULL)"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_claims_expires ON queue_claims(expires_at)")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS dead_letter_submissions ("
+        "id BIGSERIAL PRIMARY KEY, "
+        "submission_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "tenant_id TEXT, "
+        "attempts INTEGER NOT NULL, "
+        "last_flags JSONB NOT NULL, "
+        "reason TEXT NOT NULL, "
+        "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -241,6 +264,7 @@ PG_MIGRATIONS = (
     (9, _migration_9_pg),
     (10, _migration_10_pg),
     (11, _migration_11_pg),
+    (12, _migration_12_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -771,7 +795,7 @@ class PgStore:
         if exclude_tenants:
             sql += " AND tenant_id NOT IN (" + ",".join("%s" for _ in exclude_tenants) + ")"
             params.extend(exclude_tenants)
-        sql += " ORDER BY id ASC LIMIT %s"
+        sql += " ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED"
         params.append(int(limit))
         with self.conn.cursor() as cur:
             cur.execute(sql, params)
@@ -1587,6 +1611,113 @@ class PgStore:
             "hash_form": r[4],
             "grade": grade_dict,
         }
+
+    # ------------------------------------------------- Task 8: queue ----
+    def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
+        from datetime import datetime, timedelta, timezone
+        ids = list(submission_ids)
+        if not ids:
+            return 0
+        now_dt = datetime.now(timezone.utc)
+        expires_dt = now_dt + timedelta(seconds=int(ttl_seconds))
+        claimed = 0
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("DELETE FROM queue_claims WHERE expires_at <= %s", (now_dt,))
+                for sid in ids:
+                    cur.execute(
+                        "INSERT INTO queue_claims (submission_id, worker_id, claimed_at, expires_at) "
+                        "VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (submission_id) DO NOTHING",
+                        (sid, worker_id, now_dt, expires_dt),
+                    )
+                    claimed += cur.rowcount
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return claimed
+
+    def get_claimed_ids(self, submission_ids: list[str], worker_id: str) -> set[str]:
+        ids = list(submission_ids)
+        if not ids:
+            return set()
+        ph = ",".join("%s" for _ in ids)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT submission_id FROM queue_claims WHERE worker_id = %s AND submission_id IN ({ph})",
+                [worker_id] + ids,
+            )
+            rows = cur.fetchall()
+        return {r[0] for r in rows}
+
+    def release_claims(self, submission_ids: list[str], worker_id: str) -> int:
+        ids = list(submission_ids)
+        if not ids:
+            return 0
+        ph = ",".join("%s" for _ in ids)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"DELETE FROM queue_claims WHERE worker_id = %s AND submission_id IN ({ph})",
+                [worker_id] + ids,
+            )
+            released = cur.rowcount
+        self.conn.commit()
+        return int(released)
+
+    def expire_claims(self) -> int:
+        from datetime import datetime, timezone
+        now_dt = datetime.now(timezone.utc)
+        with self.conn.cursor() as cur:
+            cur.execute("DELETE FROM queue_claims WHERE expires_at <= %s", (now_dt,))
+            expired = cur.rowcount
+        self.conn.commit()
+        return int(expired)
+
+    def move_to_dead_letter(self, submission_id: str, question_id: str, tenant_id: str | None,
+                            attempts: int, last_flags: list[str], reason: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dead_letter_submissions "
+                "(submission_id, question_id, tenant_id, attempts, last_flags, reason) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (submission_id, question_id, tenant_id, int(attempts), Jsonb(list(last_flags)), reason),
+            )
+        self.conn.commit()
+
+    def list_dead_letter(self, tenant_id: str | None = None, limit: int = 100) -> list[dict]:
+        sql = (
+            "SELECT id, submission_id, question_id, tenant_id, attempts, last_flags, reason, created_at "
+            "FROM dead_letter_submissions WHERE TRUE"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant_id)
+        sql += " ORDER BY id DESC LIMIT %s"
+        params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "submission_id": r[1],
+                "question_id": r[2],
+                "tenant_id": r[3],
+                "attempts": int(r[4]),
+                "last_flags": list(r[5]) if r[5] is not None else [],
+                "reason": r[6],
+                "created_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+            }
+            for r in rows
+        ]
+
+    def get_dead_letter_count(self) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM dead_letter_submissions")
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

@@ -217,3 +217,47 @@ optimisation and rebuilds naturally):
 - Per-exam-box pause (`POST /admin/pause` with `scope="exam"`) rejects matching
   submissions with `rejected[].reason == "exam_paused"` and causes the worker
   to skip that exam box's questions. Per-tenant pause continues to return `403`.
+
+## Durable acknowledge path
+
+- `POST /v1/submissions` appends incoming items to the local per-UTC-hour WAL
+  file (`wal-{YYYYMMDDHH}.jsonl`, fsynced per write) and then commits them to
+  the configured store via `store.enqueue_many_checked(...)`.
+- HTTP `202` is returned **only after** `store.enqueue_many_checked(...)`
+  commits.
+- In single-node deployments using SQLite, the local file is the durable store.
+  In multi-node deployments (Server 1 + Ingest Node 2), **every ingest node and
+  worker must point `GAPI_STORE_PATH` at the same managed Postgres instance**;
+  the local WAL file is a node-local recovery aid, not shared replication.
+
+## Queue durability design (Task 8)
+
+This project accepts **Option B: hardened Postgres queue** instead of adding
+Redis/RabbitMQ infrastructure.
+
+- **Why not Redis/RabbitMQ yet**: managed Postgres already satisfies the
+  durable-acknowledge-before-202 rule and handles the current target scale
+  without introducing new operational dependencies or dual-write failure modes.
+  Redis hot caching is deferred; `SqliteCacheStore` / `PgCacheStore` (via
+  `open_cache(store)`) provide the durable cache layer today.
+- **Multi-worker safety (`FOR UPDATE SKIP LOCKED`)**: `PgStore.pending_page`
+  uses `ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED`, allowing concurrent
+  Postgres workers to drain distinct rows without double-processing.
+- **Visibility timeouts & crash recovery (`queue_claims`)**: Migration 12 adds
+  `queue_claims` (`submission_id`, `worker_id`, `claimed_at`, `expires_at`) and
+  `idx_claims_expires`. Workers claim each fetched page (default
+  `GAPI_WORKER_FETCH=500`, `GAPI_CLAIM_TTL_S=600`), release claims in a
+  `finally` block, and call `expire_claims()` at pass start so a crashed worker's
+  ungraded rows become eligible again once the TTL expires.
+- **Dead-letter queue (`dead_letter_submissions`)**: Migration 12 adds
+  `dead_letter_submissions`. When a row hits `max_attempts` while the provider
+  is healthy (K2/R1 contract), the worker records it in
+  `dead_letter_submissions` and saves a `status='review'` grade with
+  `attempts_exhausted` so it leaves the pending queue. Admins inspect dead
+  letters via `GET /admin/dead-letter`.
+- **Retry-storm protection**: `submissions.submission_id` has a `UNIQUE`
+  constraint and `enqueue_many_checked` is idempotent by `(submission_id,
+  content_hash)`, so repeated retries produce at most one submission row and one
+  grade.
+- **New/changed env vars**: `GAPI_WORKER_FETCH` default lowered from `20000` to
+  `500`; added `GAPI_CLAIM_TTL_S` (default `600`) and optional `GAPI_WORKER_ID`.

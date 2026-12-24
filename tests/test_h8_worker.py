@@ -76,7 +76,7 @@ def test_h8_flush_every_batches_save_grades(make_question):
     for i in range(1000):
         store.enqueue(_sub(f"S{i}"))
     stats = run_once(store, {"Q1": q}, lambda _q: _client(),
-                     model="mock", provider="mock", flush_every=200)
+                     model="mock", provider="mock", worker_fetch=1000, flush_every=200)
     assert stats.graded == 1000
     assert store.save_calls <= 6, store.save_calls
     assert store.save_calls == 5

@@ -20,6 +20,7 @@ import argparse
 import logging
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,7 +155,7 @@ def run_once(
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
     concurrency: int = 1,
-    worker_fetch: int = 20000,
+    worker_fetch: int = 500,
     flush_every: int = 500,
     max_attempts: int = 3,
     pause_file: str | None = None,
@@ -163,6 +164,8 @@ def run_once(
     injection_words: tuple[str, ...] = (),
     settings: Settings | None = None,
     gate=None,
+    worker_id: str | None = None,
+    claim_ttl_s: int = 600,
 ) -> RunStats:
     """H8: grade pending submissions in keyset pages with batched writes.
 
@@ -172,6 +175,11 @@ def run_once(
     saved as review with attempts_exhausted. Deterministic reviews are saved
     immediately. Raises LLMFatalError / BudgetExceeded / WorkerLockLost.
     """
+    active_worker_id = (
+        worker_id
+        or (settings.worker_id if settings is not None else None)
+        or f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
     if hasattr(store, "ping") and not store.ping():
         if hasattr(store, "reconnect"):
             logger.warning("worker: store ping failed; reconnecting")
@@ -182,6 +190,11 @@ def run_once(
 
     if hasattr(store, "is_global_paused") and store.is_global_paused():
         raise Paused("global pause")
+
+    if hasattr(store, "expire_claims"):
+        expired = store.expire_claims()
+        if expired:
+            logger.info("worker %s: expired %d stale claim(s)", active_worker_id, expired)
 
     active_cache = cache if cache is not None else open_cache(store)
     paused = list(store.paused_tenants()) if hasattr(store, "paused_tenants") else []
@@ -201,6 +214,7 @@ def run_once(
 
     pass_state = PassState()
     all_transient: list = []
+    sub_meta: dict[str, tuple[str, str | None]] = {}
 
     n_questions = 0
     n_pending = 0
@@ -259,8 +273,25 @@ def run_once(
                 if n is None:
                     n = store.get_attempts(g.submission_id)
                 if n >= max_attempts:
+                    flags = list(g.flags)
+                    if "attempts_exhausted" not in flags:
+                        flags.append("attempts_exhausted")
+                    if hasattr(store, "move_to_dead_letter"):
+                        meta_qid, meta_tid = sub_meta.get(
+                            g.submission_id,
+                            ("", split_namespaced(g.submission_id)[0]),
+                        )
+                        store.move_to_dead_letter(
+                            g.submission_id,
+                            meta_qid,
+                            meta_tid,
+                            n,
+                            flags,
+                            "attempts_exhausted",
+                        )
                     buffer.add(g.model_copy(update={
-                        "flags": list(g.flags) + ["attempts_exhausted"],
+                        "status": "review",
+                        "flags": flags,
                     }))
             _flush_buffer(buffer, store)
 
@@ -292,6 +323,19 @@ def run_once(
                                       exclude_tenants=paused)
             if not page:
                 break
+            after_id = page[-1][0]
+            claimed_ids: list[str] = []
+            if hasattr(store, "claim_submissions"):
+                page_ids = [sub.submission_id for _, sub in page]
+                claimed_count = store.claim_submissions(page_ids, active_worker_id, claim_ttl_s)
+                if claimed_count == 0:
+                    continue
+                if claimed_count < len(page_ids) and hasattr(store, "get_claimed_ids"):
+                    mine = store.get_claimed_ids(page_ids, active_worker_id)
+                    page = [(rid, sub) for rid, sub in page if sub.submission_id in mine]
+                    if not page:
+                        continue
+                claimed_ids = [sub.submission_id for _, sub in page]
             if client is None:
                 if eb is not None:
                     client = build_client(settings, provider=eb.provider_primary,
@@ -299,8 +343,12 @@ def run_once(
                 else:
                     client = client_factory(question)
                 n_questions += 1
-            after_id = page[-1][0]
             subs = [sub for _, sub in page]
+            for sub in subs:
+                sub_meta[sub.submission_id] = (
+                    sub.question_id,
+                    split_namespaced(sub.submission_id)[0],
+                )
             n_pending += len(subs)
 
             transient: list = []
@@ -387,6 +435,8 @@ def run_once(
                                 graded=buffer.total, paused=True)
             finally:
                 _flush_buffer(buffer, store)
+                if claimed_ids and hasattr(store, "release_claims"):
+                    store.release_claims(claimed_ids, active_worker_id)
 
             if transient:
                 all_transient.extend(transient)
@@ -423,7 +473,7 @@ def loop(
     cache: CacheStore | None = None,
     max_answer_chars: int | None = None,
     concurrency: int = 1,
-    worker_fetch: int = 20000,
+    worker_fetch: int = 500,
     flush_every: int = 500,
     max_attempts: int = 3,
     interval_s: float = 30.0,
@@ -436,11 +486,19 @@ def loop(
     injection_words: tuple[str, ...] = (),
     settings: Settings | None = None,
     gate=None,
+    worker_id: str | None = None,
+    claim_ttl_s: int = 600,
 ) -> None:
     """H8: after a pass that did work, run another immediately; only when a
     pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
     Exceptions (LLMFatalError / BudgetExceeded / WorkerLockLost) propagate.
     """
+    active_worker_id = (
+        worker_id
+        or (settings.worker_id if settings is not None else None)
+        or f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
+    logger.info("worker: starting loop with worker_id=%s", active_worker_id)
     done = 0
     k = 0
     active_cache = cache if cache is not None else open_cache(store)
@@ -457,6 +515,8 @@ def loop(
             injection_words=injection_words,
             settings=settings,
             gate=gate,
+            worker_id=active_worker_id,
+            claim_ttl_s=claim_ttl_s,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -573,6 +633,8 @@ def main(argv=None, env=None) -> int:
             injection_words=injection_words,
             settings=settings,
             gate=gate,
+            worker_id=settings.worker_id,
+            claim_ttl_s=settings.claim_ttl_s,
         )
     except WorkerLockLost as exc:
         print(f"LOCK: {exc}", file=sys.stderr)

@@ -299,6 +299,29 @@ def _migration_11_sqlite(cur) -> None:
     )
 
 
+def _migration_12_sqlite(cur) -> None:
+    """Task 8: durable queue claims and dead-letter table."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS queue_claims ("
+        "submission_id TEXT PRIMARY KEY, "
+        "worker_id TEXT NOT NULL, "
+        "claimed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "expires_at TEXT NOT NULL)"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_claims_expires ON queue_claims(expires_at)")
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS dead_letter_submissions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "submission_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "tenant_id TEXT, "
+        "attempts INTEGER NOT NULL, "
+        "last_flags TEXT NOT NULL, "
+        "reason TEXT NOT NULL, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -311,6 +334,7 @@ MIGRATIONS = (
     (9, _migration_9_sqlite),
     (10, _migration_10_sqlite),
     (11, _migration_11_sqlite),
+    (12, _migration_12_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -398,6 +422,13 @@ class SubmissionStore(Protocol):
                           question_id: str | None = None, limit: int = 100,
                           after_submission_id: str | None = None) -> list[dict]: ...
     def get_submission_full(self, submission_id: str) -> dict | None: ...
+    def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int: ...
+    def release_claims(self, submission_ids: list[str], worker_id: str) -> int: ...
+    def expire_claims(self) -> int: ...
+    def move_to_dead_letter(self, submission_id: str, question_id: str, tenant_id: str | None,
+                            attempts: int, last_flags: list[str], reason: str) -> None: ...
+    def list_dead_letter(self, tenant_id: str | None = None, limit: int = 100) -> list[dict]: ...
+    def get_dead_letter_count(self) -> int: ...
 
 
 # --------------------------------------------------------- in memory ----
@@ -429,6 +460,9 @@ class InMemorySubmissionStore:
         self._audit_log: list[dict] = []
         self._audit_seq: int = 0
         self._provider_health: dict[str, dict] = {}
+        self._claims: dict[str, tuple[str, datetime, datetime]] = {}
+        self._dead_letter: list[dict] = []
+        self._dead_letter_seq: int = 0
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
@@ -1138,6 +1172,69 @@ class InMemorySubmissionStore:
             "hash_form": self._hash_forms.get(submission_id),
             "grade": g.model_dump(mode="json") if g is not None else None,
         }
+
+    # ------------------------------------------------- Task 8: queue ----
+    def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
+        if not submission_ids:
+            return 0
+        now_dt = datetime.now(timezone.utc)
+        expires_dt = now_dt + timedelta(seconds=int(ttl_seconds))
+        self.expire_claims()
+        claimed = 0
+        for sid in submission_ids:
+            existing = self._claims.get(sid)
+            if existing is None:
+                self._claims[sid] = (worker_id, now_dt, expires_dt)
+                claimed += 1
+        return claimed
+
+    def get_claimed_ids(self, submission_ids: list[str], worker_id: str) -> set[str]:
+        out: set[str] = set()
+        for sid in submission_ids:
+            existing = self._claims.get(sid)
+            if existing is not None and existing[0] == worker_id:
+                out.add(sid)
+        return out
+
+    def release_claims(self, submission_ids: list[str], worker_id: str) -> int:
+        released = 0
+        for sid in submission_ids:
+            existing = self._claims.get(sid)
+            if existing is not None and existing[0] == worker_id:
+                del self._claims[sid]
+                released += 1
+        return released
+
+    def expire_claims(self) -> int:
+        now_dt = datetime.now(timezone.utc)
+        expired = [sid for sid, (_wid, _cat, exp) in self._claims.items() if exp <= now_dt]
+        for sid in expired:
+            del self._claims[sid]
+        return len(expired)
+
+    def move_to_dead_letter(self, submission_id: str, question_id: str, tenant_id: str | None,
+                            attempts: int, last_flags: list[str], reason: str) -> None:
+        self._dead_letter_seq += 1
+        self._dead_letter.append({
+            "id": self._dead_letter_seq,
+            "submission_id": submission_id,
+            "question_id": question_id,
+            "tenant_id": tenant_id,
+            "attempts": int(attempts),
+            "last_flags": list(last_flags),
+            "reason": reason,
+            "created_at": _utc_now_iso(),
+        })
+
+    def list_dead_letter(self, tenant_id: str | None = None, limit: int = 100) -> list[dict]:
+        items = self._dead_letter
+        if tenant_id is not None:
+            items = [e for e in items if e["tenant_id"] == tenant_id]
+        items = list(reversed(items))
+        return [dict(e, last_flags=list(e["last_flags"])) for e in items[: int(limit)]]
+
+    def get_dead_letter_count(self) -> int:
+        return len(self._dead_letter)
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -2212,6 +2309,101 @@ class SqliteStore:
             "hash_form": r[4],
             "grade": grade_dict,
         }
+
+    # ------------------------------------------------- Task 8: queue ----
+    def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
+        if not submission_ids:
+            return 0
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(seconds=int(ttl_seconds))).isoformat()
+        self.conn.execute("DELETE FROM queue_claims WHERE expires_at <= ?", (now_iso,))
+        claimed = 0
+        for sid in submission_ids:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO queue_claims (submission_id, worker_id, claimed_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (sid, worker_id, now_iso, expires_iso),
+            )
+            claimed += cur.rowcount
+        self.conn.commit()
+        return claimed
+
+    def get_claimed_ids(self, submission_ids: list[str], worker_id: str) -> set[str]:
+        if not submission_ids:
+            return set()
+        ph = ",".join("?" for _ in submission_ids)
+        rows = self.conn.execute(
+            f"SELECT submission_id FROM queue_claims WHERE worker_id = ? AND submission_id IN ({ph})",
+            [worker_id] + list(submission_ids),
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    def release_claims(self, submission_ids: list[str], worker_id: str) -> int:
+        if not submission_ids:
+            return 0
+        ph = ",".join("?" for _ in submission_ids)
+        cur = self.conn.execute(
+            f"DELETE FROM queue_claims WHERE worker_id = ? AND submission_id IN ({ph})",
+            [worker_id] + list(submission_ids),
+        )
+        self.conn.commit()
+        return int(cur.rowcount)
+
+    def expire_claims(self) -> int:
+        now_iso = _utc_now_iso()
+        cur = self.conn.execute("DELETE FROM queue_claims WHERE expires_at <= ?", (now_iso,))
+        self.conn.commit()
+        return int(cur.rowcount)
+
+    def move_to_dead_letter(self, submission_id: str, question_id: str, tenant_id: str | None,
+                            attempts: int, last_flags: list[str], reason: str) -> None:
+        now_iso = _utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO dead_letter_submissions "
+            "(submission_id, question_id, tenant_id, attempts, last_flags, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                submission_id,
+                question_id,
+                tenant_id,
+                int(attempts),
+                json.dumps(list(last_flags), ensure_ascii=False),
+                reason,
+                now_iso,
+            ),
+        )
+        self.conn.commit()
+
+    def list_dead_letter(self, tenant_id: str | None = None, limit: int = 100) -> list[dict]:
+        sql = (
+            "SELECT id, submission_id, question_id, tenant_id, attempts, last_flags, reason, created_at "
+            "FROM dead_letter_submissions WHERE 1=1"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "submission_id": r[1],
+                "question_id": r[2],
+                "tenant_id": r[3],
+                "attempts": int(r[4]),
+                "last_flags": json.loads(r[5]) if r[5] is not None else [],
+                "reason": r[6],
+                "created_at": r[7],
+            }
+            for r in rows
+        ]
+
+    def get_dead_letter_count(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) FROM dead_letter_submissions").fetchone()
+        return int(row[0]) if row else 0
 
 # -------------------------------------------------- factory (P2-17) ------
 

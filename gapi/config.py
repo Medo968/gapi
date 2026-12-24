@@ -69,7 +69,7 @@ class Settings:
     llm_concurrency: int = 4
     llm_max_rps: float = 0.0
     llm_max_tpm: float = 0.0
-    worker_fetch: int = 20000
+    worker_fetch: int = 500
     flush_every: int = 500
     max_attempts: int = 3
     webhook_interval_s: float = 15.0
@@ -77,6 +77,8 @@ class Settings:
     outage_backoff_max_s: int = 900
     webhook_concurrency: int = 4
     provider_fallback: str | None = None
+    claim_ttl_s: int = 600
+    worker_id: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -205,9 +207,13 @@ class Settings:
         if llm_max_tpm < 0:
             raise ConfigError(f"llm_max_tpm must be >= 0, got {llm_max_tpm}")
 
-        worker_fetch = _int_env(env, "GAPI_WORKER_FETCH", 20000)
+        worker_fetch = _int_env(env, "GAPI_WORKER_FETCH", 500)
         if worker_fetch < 1:
             raise ConfigError(f"worker_fetch must be >= 1, got {worker_fetch}")
+        claim_ttl_s = _int_env(env, "GAPI_CLAIM_TTL_S", 600)
+        if claim_ttl_s < 1:
+            raise ConfigError(f"claim_ttl_s must be >= 1, got {claim_ttl_s}")
+        worker_id = env.get("GAPI_WORKER_ID") or None
         flush_every = _int_env(env, "GAPI_FLUSH_EVERY", 500)
         if flush_every < 1:
             raise ConfigError(f"flush_every must be >= 1, got {flush_every}")
@@ -271,6 +277,8 @@ class Settings:
             outage_backoff_max_s=outage_backoff_max_s,
             webhook_concurrency=webhook_concurrency,
             provider_fallback=provider_fallback,
+            claim_ttl_s=claim_ttl_s,
+            worker_id=worker_id,
         )
 
 

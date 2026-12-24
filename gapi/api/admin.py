@@ -268,4 +268,14 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
     ) -> dict[str, Any]:
         return {"providers": store.get_provider_health()}
 
+    # ------------------------------------------------------- dead letter ----
+    @router.get("/dead-letter")
+    def list_dead_letter_admin(
+        tenant_id: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=1000),
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        items = store.list_dead_letter(tenant_id=tenant_id, limit=limit)
+        return {"items": items, "count": store.get_dead_letter_count()}
+
     return router
