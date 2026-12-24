@@ -308,6 +308,12 @@ def run_once(
                     try:
                         pipe.grade(remaining, on_grade=on_grade)
                         remaining = []
+                        hf = pipe.hash_forms_by_submission()
+                        if hf and hasattr(store, "set_submission_hash_forms"):
+                            store.set_submission_hash_forms(hf)
+                        hf = pipe.hash_forms_by_submission()
+                        if hf and hasattr(store, "set_submission_hash_forms"):
+                            store.set_submission_hash_forms(hf)
                     except ProviderUnavailable as exc:
                         _flush_buffer(buffer, store)
                         fb = None

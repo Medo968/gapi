@@ -140,6 +140,26 @@ class Pipeline:
             return None
         return self.exam_box.effective_calibration_limit()
 
+    def hash_forms_by_submission(self) -> dict[str, str]:
+        """Return {submission_id: hash_form} for every submission graded in
+        this pipeline session. Only includes submissions actually processed
+        (matches self._grades keys)."""
+        out = {}
+        for sid, key in self._key_of.items():
+            if sid in self._grades and key in self._hash_of:
+                out[sid] = self._hash_of[key]
+        return out
+
+    def hash_forms_by_submission(self) -> dict[str, str]:
+        """Return {submission_id: hash_form} for every submission graded in
+        this pipeline session. Only includes submissions actually processed
+        (matches self._grades keys)."""
+        out = {}
+        for sid, key in self._key_of.items():
+            if sid in self._grades and key in self._hash_of:
+                out[sid] = self._hash_of[key]
+        return out
+
     def _key(self, hash_form: str) -> str:
         return question_cache_key(
             self.question, hash_form,

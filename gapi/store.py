@@ -178,6 +178,47 @@ def _migration_9_sqlite(cur) -> None:
     )
 
 
+def _migration_10_sqlite(cur) -> None:
+    """Task 9: persistent overrides + submissions.hash_form for backfill.
+    answer_hash is the normalized hash_form (not the full cache key).
+    cache_key is the full key at the time of the override, used to update the
+    durable cache directly. Submissions created before this migration have
+    hash_form = NULL and are never returned by
+    find_grade_submission_ids_for_override (documented limitation)."""
+    cur.execute("ALTER TABLE submissions ADD COLUMN hash_form TEXT")
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_submissions_q_hash "
+        "ON submissions(question_id, hash_form) WHERE hash_form IS NOT NULL"
+    )
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS overrides ("
+        "override_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "tenant_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "rubric_version TEXT NOT NULL, "
+        "answer_hash TEXT NOT NULL, "
+        "cache_key TEXT NOT NULL, "
+        "old_item_ids TEXT, "
+        "new_item_ids TEXT NOT NULL, "
+        "teacher_id TEXT NOT NULL, "
+        "reason TEXT NOT NULL, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "backfill_status TEXT NOT NULL DEFAULT 'pending', "
+        "backfill_progress INTEGER NOT NULL DEFAULT 0, "
+        "backfill_total INTEGER, "
+        "backfill_completed_at TEXT)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_overrides_lookup "
+        "ON overrides(tenant_id, question_id, answer_hash)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_overrides_backfill "
+        "ON overrides(backfill_status)"
+    )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -188,6 +229,7 @@ MIGRATIONS = (
     (7, _migration_7_sqlite),
     (8, _migration_8_sqlite),
     (9, _migration_9_sqlite),
+    (10, _migration_10_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -267,6 +309,9 @@ class InMemorySubmissionStore:
         self._tenant: dict[str, str] = {}
         self._hash: dict[str, str | None] = {}
         self._tenants: dict[str, Tenant] = {}
+        self._overrides: dict[int, dict] = {}
+        self._hash_forms: dict[str, str] = {}
+        self._override_seq: int = 0
         self._rowid: dict[str, int] = {}
         self._next_id = 1
         self._attempts: dict[str, int] = {}
@@ -614,6 +659,101 @@ class InMemorySubmissionStore:
             items.append(q.model_copy(update={"tenant_id": tid}))
         items.sort(key=lambda q: q.question_id)
         return items
+
+    # ------------------------------------------------- Task 9: overrides ----
+    def set_submission_hash_form(self, submission_id: str, hash_form: str) -> None:
+        if submission_id not in self._submissions:
+            return
+        self._hash_forms[submission_id] = hash_form
+
+    def set_submission_hash_forms(self, mapping: dict) -> int:
+        if not mapping:
+            return 0
+        count = 0
+        for sid, hf in mapping.items():
+            if sid in self._submissions:
+                self._hash_forms[sid] = hf
+                count += 1
+        return count
+
+    def save_override(self, record: dict) -> int:
+        self._override_seq += 1
+        oid = self._override_seq
+        r = dict(record)
+        r["override_id"] = oid
+        r.setdefault("backfill_status", "pending")
+        r.setdefault("backfill_progress", 0)
+        r.setdefault("backfill_total", None)
+        r.setdefault("backfill_completed_at", None)
+        self._overrides[oid] = r
+        return oid
+
+    def get_override(self, override_id: int):
+        return self._overrides.get(override_id)
+
+    def list_overrides(self, tenant_id=None, question_id=None, status=None) -> list:
+        items = list(self._overrides.values())
+        if tenant_id is not None:
+            items = [r for r in items if r.get("tenant_id") == tenant_id]
+        if question_id is not None:
+            items = [r for r in items if r.get("question_id") == question_id]
+        if status is not None:
+            items = [r for r in items if r.get("backfill_status") == status]
+        return sorted(items, key=lambda r: r["override_id"])
+
+    def update_override_progress(self, override_id: int, *, status: str, progress: int,
+                                  total=None, completed_at=None) -> None:
+        r = self._overrides.get(override_id)
+        if r is None:
+            return
+        r["backfill_status"] = status
+        r["backfill_progress"] = progress
+        if total is not None:
+            r["backfill_total"] = total
+        if completed_at is not None:
+            r["backfill_completed_at"] = completed_at
+
+    def find_grade_submission_ids_for_override(self, tenant_id: str, question_id: str,
+                                                rubric_version: str, hash_form: str,
+                                                *, after_submission_id=None, limit=1000) -> list:
+        """Rows inserted before migration 10 have NULL hash_form and are never
+        returned. Backfill any legacy rows manually via a one-off script that
+        re-normalizes answers, if needed."""
+        out = []
+        for sid in sorted(self._grades.keys()):
+            g = self._grades[sid]
+            if g.rubric_version != rubric_version:
+                continue
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            sub = self._submissions.get(sid)
+            if sub is None or sub.question_id != question_id:
+                continue
+            if self._hash_forms.get(sid) != hash_form:
+                continue
+            if after_submission_id is not None and sid <= after_submission_id:
+                continue
+            out.append(sid)
+            if len(out) >= limit:
+                break
+        return out
+
+    def backfill_grades_batch(self, submission_ids: list, *, new_item_ids: list,
+                               new_score: float, new_reason: str) -> int:
+        count = 0
+        for sid in submission_ids:
+            g = self._grades.get(sid)
+            if g is None:
+                continue
+            self._grades[sid] = g.model_copy(update={
+                "item_ids": list(new_item_ids),
+                "score": new_score,
+                "reason": new_reason,
+                "flags": ["teacher_override"],
+                "tier": 0,
+            })
+            count += 1
+        return count
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -1174,6 +1314,158 @@ class SqliteStore:
         sql += " ORDER BY question_id"
         rows = self.conn.execute(sql, params).fetchall()
         return [_Q.model_validate(json.loads(r[0])).model_copy(update={"tenant_id": r[1]}) for r in rows]
+
+    # ------------------------------------------------- Task 9: overrides ----
+    def set_submission_hash_form(self, submission_id: str, hash_form: str) -> None:
+        self.conn.execute(
+            "UPDATE submissions SET hash_form = ? WHERE submission_id = ?",
+            (hash_form, submission_id),
+        )
+        self.conn.commit()
+
+    def set_submission_hash_forms(self, mapping: dict) -> int:
+        if not mapping:
+            return 0
+        count = 0
+        for sid, hf in mapping.items():
+            cur = self.conn.execute(
+                "UPDATE submissions SET hash_form = ? WHERE submission_id = ?",
+                (hf, sid),
+            )
+            count += cur.rowcount
+        self.conn.commit()
+        return count
+
+    def save_override(self, record: dict) -> int:
+        import json as _json
+        old_ids = record.get("old_item_ids")
+        cur = self.conn.execute(
+            "INSERT INTO overrides (tenant_id, exam_id, question_id, rubric_version, "
+            "answer_hash, cache_key, old_item_ids, new_item_ids, teacher_id, reason, "
+            "backfill_status, backfill_progress, backfill_total) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (record["tenant_id"], record["exam_id"], record["question_id"],
+             record["rubric_version"], record["answer_hash"], record["cache_key"],
+             _json.dumps(old_ids, ensure_ascii=False) if old_ids is not None else None,
+             _json.dumps(record["new_item_ids"], ensure_ascii=False),
+             record["teacher_id"], record["reason"],
+             record.get("backfill_status", "pending"),
+             record.get("backfill_progress", 0),
+             record.get("backfill_total")),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_override(self, override_id: int):
+        import json as _json
+        row = self.conn.execute(
+            "SELECT override_id, tenant_id, exam_id, question_id, rubric_version, "
+            "answer_hash, cache_key, old_item_ids, new_item_ids, teacher_id, reason, "
+            "created_at, backfill_status, backfill_progress, backfill_total, "
+            "backfill_completed_at FROM overrides WHERE override_id = ?",
+            (override_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "override_id": row[0], "tenant_id": row[1], "exam_id": row[2],
+            "question_id": row[3], "rubric_version": row[4], "answer_hash": row[5],
+            "cache_key": row[6],
+            "old_item_ids": _json.loads(row[7]) if row[7] is not None else None,
+            "new_item_ids": _json.loads(row[8]),
+            "teacher_id": row[9], "reason": row[10], "created_at": row[11],
+            "backfill_status": row[12], "backfill_progress": row[13],
+            "backfill_total": row[14], "backfill_completed_at": row[15],
+        }
+
+    def list_overrides(self, tenant_id=None, question_id=None, status=None) -> list:
+        import json as _json
+        sql = ("SELECT override_id, tenant_id, exam_id, question_id, rubric_version, "
+               "answer_hash, cache_key, old_item_ids, new_item_ids, teacher_id, reason, "
+               "created_at, backfill_status, backfill_progress, backfill_total, "
+               "backfill_completed_at FROM overrides WHERE 1=1")
+        params = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if question_id is not None:
+            sql += " AND question_id = ?"
+            params.append(question_id)
+        if status is not None:
+            sql += " AND backfill_status = ?"
+            params.append(status)
+        sql += " ORDER BY override_id ASC"
+        rows = self.conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            out.append({
+                "override_id": r[0], "tenant_id": r[1], "exam_id": r[2],
+                "question_id": r[3], "rubric_version": r[4], "answer_hash": r[5],
+                "cache_key": r[6],
+                "old_item_ids": _json.loads(r[7]) if r[7] is not None else None,
+                "new_item_ids": _json.loads(r[8]),
+                "teacher_id": r[9], "reason": r[10], "created_at": r[11],
+                "backfill_status": r[12], "backfill_progress": r[13],
+                "backfill_total": r[14], "backfill_completed_at": r[15],
+            })
+        return out
+
+    def update_override_progress(self, override_id: int, *, status: str, progress: int,
+                                  total=None, completed_at=None) -> None:
+        if completed_at is not None and total is not None:
+            self.conn.execute(
+                "UPDATE overrides SET backfill_status = ?, backfill_progress = ?, "
+                "backfill_total = ?, backfill_completed_at = ? WHERE override_id = ?",
+                (status, progress, total, completed_at, override_id),
+            )
+        elif total is not None:
+            self.conn.execute(
+                "UPDATE overrides SET backfill_status = ?, backfill_progress = ?, "
+                "backfill_total = ? WHERE override_id = ?",
+                (status, progress, total, override_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE overrides SET backfill_status = ?, backfill_progress = ? "
+                "WHERE override_id = ?",
+                (status, progress, override_id),
+            )
+        self.conn.commit()
+
+    def find_grade_submission_ids_for_override(self, tenant_id: str, question_id: str,
+                                                rubric_version: str, hash_form: str,
+                                                *, after_submission_id=None, limit=1000) -> list:
+        """Rows inserted before migration 10 have NULL hash_form and are never
+        returned. Backfill any legacy rows manually via a one-off script that
+        re-normalizes answers, if needed."""
+        sql = ("SELECT g.submission_id FROM grades g "
+               "JOIN submissions s ON g.submission_id = s.submission_id "
+               "WHERE s.tenant_id = ? AND s.question_id = ? "
+               "AND g.rubric_version = ? AND s.hash_form = ?")
+        params = [tenant_id, question_id, rubric_version, hash_form]
+        if after_submission_id is not None:
+            sql += " AND g.submission_id > ?"
+            params.append(after_submission_id)
+        sql += " ORDER BY g.submission_id ASC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [r[0] for r in rows]
+
+    def backfill_grades_batch(self, submission_ids: list, *, new_item_ids: list,
+                               new_score: float, new_reason: str) -> int:
+        if not submission_ids:
+            return 0
+        import json as _json
+        ph = ",".join("?" for _ in submission_ids)
+        item_ids_json = _json.dumps(list(new_item_ids), ensure_ascii=False)
+        flags_json = _json.dumps(["teacher_override"], ensure_ascii=False)
+        cur = self.conn.execute(
+            "UPDATE grades SET item_ids = ?, score = ?, reason = ?, flags = ?, tier = ? "
+            "WHERE submission_id IN (%s)" % ph,
+            [item_ids_json, new_score, new_reason, flags_json, 0] + list(submission_ids),
+        )
+        self.conn.commit()
+        return cur.rowcount
 
 # -------------------------------------------------- factory (P2-17) ------
 
