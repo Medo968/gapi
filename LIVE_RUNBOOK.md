@@ -15,10 +15,10 @@ Read this before you spend credit. Every command below was checked against
 PowerShell:
 
     $env:OPENROUTER_API_KEY = "sk-or-..."
-    $env:GAPI_PROVIDER_ONLY  = "modelrun"
+    $env:GAPI_PROVIDER_ONLY  = "together"
     $env:GAPI_MODEL          = "deepseek/deepseek-v4.1-flash-1214"
 
-`GAPI_PROVIDER_ONLY` defaults to `modelrun` if unset. Do not change it
+`GAPI_PROVIDER_ONLY` defaults to `together` if unset. Do not change it
 without Medo's sign-off ? pinning to a different provider changes model
 behaviour and pricing.
 
@@ -214,7 +214,7 @@ Analytics: functions in gapi/analytics.py; no CLI yet.
 
 - GAPI_STORE_PATH (gapi.db), GAPI_WAL_ROOT (unset), GAPI_PROVIDER (mock)
 - GAPI_MODEL (per provider; openrouter default deepseek/deepseek-v4.1-flash-1214)
-- GAPI_PROVIDER_ONLY (modelrun), OPENROUTER_API_KEY (required if openrouter)
+- GAPI_PROVIDER_ONLY (together), OPENROUTER_API_KEY (required if openrouter)
 - GAPI_BATCH_SIZE (20..50), GAPI_INTERVAL_S (30; long-running loop, was 3600)
 - GAPI_HOST/GAPI_PORT (127.0.0.1:8000)
 - GAPI_API_TOKEN, GAPI_REQUIRE_AUTH (false)

@@ -3,6 +3,7 @@
   "tenant_id": "default",
   "provider_primary": "together",
   "model_slug": "deepseek/deepseek-v4.1-flash-1214",
+  "model_slug_fallback": null,
   "provider_fallback": null,
   "consecutive_errors_before_failover": 5,
   "temperature": 0.0,

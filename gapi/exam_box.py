@@ -43,6 +43,7 @@ class ExamBoxConfig(BaseModel):
     tenant_id: str = Field(default="default", min_length=1)
     provider_primary: str = Field(default="together", min_length=1)
     model_slug: str = Field(default="deepseek/deepseek-v4.1-flash-1214", min_length=1)
+    model_slug_fallback: str | None = None
     provider_fallback: str | None = None
     consecutive_errors_before_failover: int = Field(default=5, ge=1, le=100)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -69,6 +70,10 @@ class ExamBoxConfig(BaseModel):
         if self.cache_scope == "global_exam":
             return "GLOBAL"
         return self.tenant_id
+
+    def effective_fallback_model(self) -> str:
+        """Task 7: fallback model is model_slug_fallback or model_slug."""
+        return self.model_slug_fallback or self.model_slug
 
     def effective_calibration_limit(self) -> int:
         """Auto-cap calibration examples to <= 8 when prefix caching is off."""

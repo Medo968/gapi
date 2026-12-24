@@ -86,6 +86,7 @@ class CalibrationAnswer(_Contract):
 class Question(_Contract):
     exam_id: NonEmptyText
     question_id: NonEmptyText
+    tenant_id: NonEmptyText = "default"
     subject: NonEmptyText | None = None
     lang: Lang
     text: NonEmptyText

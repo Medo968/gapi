@@ -5,7 +5,7 @@ One LLMClient protocol, two implementations:
   MockClient        offline and deterministic. Powers tests and the offline CLI.
   OpenRouterClient  live calls, Phase 1 target: DeepSeek V4.1 Flash through
                     OpenRouter, provider selected by GAPI_PROVIDER_ONLY
-                    (default modelrun), temperature 0, reasoning off.
+                    (default together), temperature 0, reasoning off.
 
 Honoured here: timeout plus exponential backoff with jitter on 429 and 5xx,
 token usage parsed and logged on every call, and provider policy sent in every
@@ -176,7 +176,7 @@ class OpenRouterClient:
         api_key: str,
         model: str,
         *,
-        provider_only: tuple[str, ...],
+        provider_only: tuple[str, ...] | None,
         allow_fallbacks: bool = False,
         data_collection: str = "deny",
         temperature: float = 0.0,
@@ -194,6 +194,7 @@ class OpenRouterClient:
         if not api_key:
             raise ValueError("an OpenRouter api key is required")
         self.model = model
+        self.provider_only = provider_only
         self.url = url
         self.max_retries = max_retries
         self._backoff_base = backoff_base
@@ -214,7 +215,7 @@ class OpenRouterClient:
             "max_tokens": max_tokens,
             "reasoning": self._reasoning,
             "provider": {
-                "only": list(provider_only),
+                "only": list(provider_only) if provider_only else [],
                 "allow_fallbacks": allow_fallbacks,
                 "data_collection": data_collection,
             },
@@ -368,6 +369,8 @@ class OpenRouterClient:
             raise LLMError("malformed completion response") from exc
         usage = parse_usage(data.get("usage") or {})
         provider = str(data.get("provider") or "")
+        if not provider:
+            provider = self.provider_only[0] if self.provider_only else "openrouter"
         model = str(data.get("model") or self.model)
         logger.info(
             "llm usage model=%s provider=%s prompt=%d completion=%d reasoning=%d cached=%d",
@@ -389,7 +392,7 @@ DEFAULT_OLLAMA_MODEL = "medo-fast:latest"
 
 
 # F2: single source of truth for provider slug and model defaults.
-DEFAULT_PROVIDER_SLUG = "modelrun"
+DEFAULT_PROVIDER_SLUG = "together"
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 
@@ -652,3 +655,26 @@ class UsageRecorder:
         self.reasoning_tokens += reply.usage.reasoning_tokens
         self.cached_tokens += reply.usage.cached_prompt_tokens
         return reply
+
+# ----------------------------------------------------- provider registry (T7) --
+_PROVIDER_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def build_client(settings, *, provider=None, model=None, gate=None):
+    """Task 7 provider registry. mock/ollama/openrouter are special; any other
+    non-empty slug is an OpenRouter pin (provider_only=(slug,)). Never raises
+    for an unknown slug. Explicit 'openrouter' is pin-less; when the slug comes
+    from settings it pins settings.provider_only."""
+    slug = provider if provider is not None else settings.provider
+    chosen_model = model if model is not None else settings.model
+    if slug == "mock":
+        return MockClient(mode=settings.mock_mode)
+    if slug == "ollama":
+        return OllamaClient(model=chosen_model, base_url=settings.ollama_url)
+    if slug == "openrouter":
+        pin = None if provider is not None else (settings.provider_only,)
+        return OpenRouterClient(api_key=settings.openrouter_key, model=chosen_model,
+                                provider_only=pin, gate=gate)
+    return OpenRouterClient(api_key=settings.openrouter_key,
+                            model=chosen_model or DEFAULT_OPENROUTER_MODEL,
+                            provider_only=(slug,), gate=gate)

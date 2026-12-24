@@ -611,7 +611,7 @@ class InMemorySubmissionStore:
                 continue
             if exam_id is not None and q.exam_id != exam_id:
                 continue
-            items.append(q)
+            items.append(q.model_copy(update={"tenant_id": tid}))
         items.sort(key=lambda q: q.question_id)
         return items
 
@@ -1163,7 +1163,7 @@ class SqliteStore:
 
     def list_questions(self, tenant_id: str | None = None, exam_id: str | None = None):
         from .schema import Question as _Q
-        sql = "SELECT question_json FROM questions WHERE 1=1"
+        sql = "SELECT question_json, tenant_id FROM questions WHERE 1=1"
         params = []
         if tenant_id is not None:
             sql += " AND tenant_id = ?"
@@ -1173,7 +1173,7 @@ class SqliteStore:
             params.append(exam_id)
         sql += " ORDER BY question_id"
         rows = self.conn.execute(sql, params).fetchall()
-        return [_Q.model_validate(json.loads(r[0])) for r in rows]
+        return [_Q.model_validate(json.loads(r[0])).model_copy(update={"tenant_id": r[1]}) for r in rows]
 
 # -------------------------------------------------- factory (P2-17) ------
 

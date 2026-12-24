@@ -16,8 +16,8 @@ from gapi import llm, pricing
 pytestmark = pytest.mark.synthetic
 
 
-def test_default_provider_slug_is_modelrun():
-    assert llm.DEFAULT_PROVIDER_SLUG == "modelrun"
+def test_default_provider_slug_is_together():
+    assert llm.DEFAULT_PROVIDER_SLUG == "together"
 
 
 def test_default_openrouter_model_is_1214():

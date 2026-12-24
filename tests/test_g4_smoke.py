@@ -19,7 +19,7 @@ from gapi.llm import LLMReply, TokenUsage
 pytestmark = pytest.mark.synthetic
 
 SLUG = "deepseek/deepseek-v4.1-flash-1214"
-PROVIDER = "modelrun"
+PROVIDER = "together"
 
 
 def _fake_get_ok(slug=SLUG):

@@ -148,7 +148,7 @@ def test_batch_size_boundary_20_accepted():
 # ---- provider_only (added for worker's build_client) ----
 def test_provider_only_default():
     s = Settings.from_env({})
-    assert s.provider_only == "modelrun"
+    assert s.provider_only == "together"
 
 
 def test_provider_only_from_env():

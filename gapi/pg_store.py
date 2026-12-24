@@ -971,7 +971,7 @@ class PgStore:
 
     def list_questions(self, tenant_id: str | None = None, exam_id: str | None = None):
         from .schema import Question as _Q
-        sql = "SELECT question_json FROM questions WHERE TRUE"
+        sql = "SELECT question_json, tenant_id FROM questions WHERE TRUE"
         params = []
         if tenant_id is not None:
             sql += " AND tenant_id = %s"
@@ -983,7 +983,7 @@ class PgStore:
         with self.conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
-        return [_Q.model_validate(dict(r[0])) for r in rows]
+        return [_Q.model_validate(dict(r[0])).model_copy(update={"tenant_id": r[1]}) for r in rows]
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

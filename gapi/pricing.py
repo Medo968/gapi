@@ -20,6 +20,9 @@ MODELRUN = Pricing(input=0.035e-6, output=0.22e-6, cache_read=0.001e-6)
 _PROVIDER_PRICING = {
     "sail-research": SAIL_RESEARCH,
     "modelrun": MODELRUN,
+    # Task 7: Together serves the same DeepSeek V4.1 Flash 1214 model; rates
+    # aliased to the modelrun entry, provisional until a live smoke confirms.
+    "together": MODELRUN,
 }
 
 

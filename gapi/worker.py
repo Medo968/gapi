@@ -35,6 +35,7 @@ from .llm import (
     OllamaClient,
     OpenRouterClient,
     ProviderUnavailable,
+    build_client as _llm_build_client,
 )
 from .budget import Budget, BudgetExceeded
 from .llm_gate import LLMGate
@@ -160,6 +161,8 @@ def run_once(
     budget: Budget | None = None,
     breaker_fails: int = 0,
     injection_words: tuple[str, ...] = (),
+    settings: Settings | None = None,
+    gate=None,
 ) -> RunStats:
     """H8: grade pending submissions in keyset pages with batched writes.
 
@@ -198,15 +201,16 @@ def run_once(
 
     pause_check = (lambda: os.path.exists(pause_file)) if pause_file else None
 
-    def _make_pipe(q: Question, cli: LLMClient) -> Pipeline:
+    def _make_pipe(q: Question, cli: LLMClient, *, q_model, q_provider, q_breaker, eb) -> Pipeline:
         return Pipeline(
             q, cli,
-            model=model, provider=provider,
+            model=q_model, provider=q_provider,
             cache=active_cache,
+            exam_box=eb,
             config=PipelineConfig(batch_size=batch_size,
                                   max_answer_chars=max_answer_chars,
                                   concurrency=concurrency,
-                                  breaker_fails=breaker_fails,
+                                  breaker_fails=q_breaker,
                                   pass_state=pass_state,
                                   routing=routing_config_from_question(q, injection_words=injection_words)),
             budget=budget,
@@ -254,6 +258,13 @@ def run_once(
 
     for qid in sorted(questions):
         question = questions[qid]
+        eb = None
+        if settings is not None and hasattr(store, "get_exam_box"):
+            eb = store.get_exam_box(getattr(question, "tenant_id", "default"), question.exam_id)
+        q_model = eb.model_slug if eb is not None else model
+        q_provider = eb.provider_primary if eb is not None else provider
+        q_breaker = eb.consecutive_errors_before_failover if eb is not None else breaker_fails
+        failed_over = False
         client = None
         after_id = 0
         while True:
@@ -268,7 +279,11 @@ def run_once(
             if not page:
                 break
             if client is None:
-                client = client_factory(question)
+                if eb is not None:
+                    client = build_client(settings, provider=eb.provider_primary,
+                                          model=eb.model_slug, gate=gate)
+                else:
+                    client = client_factory(question)
                 n_questions += 1
             after_id = page[-1][0]
             subs = [sub for _, sub in page]
@@ -287,13 +302,32 @@ def run_once(
             remaining = subs
             try:
                 while remaining:
-                    pipe = _make_pipe(question, client)
+                    pipe = _make_pipe(question, client, q_model=q_model,
+                                      q_provider=q_provider, q_breaker=q_breaker, eb=eb)
                     buffer.cache_flush = pipe.flush_cache
                     try:
                         pipe.grade(remaining, on_grade=on_grade)
                         remaining = []
                     except ProviderUnavailable as exc:
                         _flush_buffer(buffer, store)
+                        fb = None
+                        if settings is not None and not failed_over:
+                            if eb is not None and eb.provider_fallback:
+                                fb = (eb.provider_fallback,
+                                      eb.model_slug_fallback or eb.model_slug)
+                            elif settings.provider_fallback:
+                                fb = (settings.provider_fallback, settings.model)
+                        if fb is not None:
+                            fb_provider, fb_model = fb
+                            client = build_client(settings, provider=fb_provider,
+                                                  model=fb_model, gate=gate)
+                            q_model, q_provider = fb_model, fb_provider
+                            failed_over = True
+                            pass_state.consecutive_failures = 0
+                            remaining = [sub for sub in remaining
+                                         if sub.submission_id not in handled_ids]
+                            logger.warning("worker: question %s failing over to %s", qid, fb_provider)
+                            continue
                         if not _send_canary(qid, question, client):
                             logger.warning(
                                 "worker: provider outage (%s); canary failed, stopping pass",
@@ -365,6 +399,8 @@ def loop(
     breaker_fails: int = 0,
     outage_backoff_max_s: float = 900.0,
     injection_words: tuple[str, ...] = (),
+    settings: Settings | None = None,
+    gate=None,
 ) -> None:
     """H8: after a pass that did work, run another immediately; only when a
     pass grades nothing (idle) sleep interval_s. iterations=N runs N passes.
@@ -384,6 +420,8 @@ def loop(
             budget=budget,
             breaker_fails=breaker_fails,
             injection_words=injection_words,
+            settings=settings,
+            gate=gate,
         )
         logger.info(
             "worker: questions=%d pending=%d graded=%d",
@@ -404,24 +442,9 @@ def loop(
 
 # ----------------------------------------------------- entry point (P2-14) --
 
-def build_client(settings: Settings, gate=None) -> LLMClient:
-    """Build a client based on settings.provider.
-
-    For openrouter, provider_only=(settings.provider_only,) is passed so the
-    request body pins the provider (allow_fallbacks=False is the default).
-    """
-    if settings.provider == "mock":
-        return MockClient(mode=settings.mock_mode)
-    if settings.provider == "ollama":
-        return OllamaClient(model=settings.model, base_url=settings.ollama_url)
-    if settings.provider == "openrouter":
-        return OpenRouterClient(
-            api_key=settings.openrouter_key,
-            model=settings.model,
-            provider_only=(settings.provider_only,),
-            gate=gate,
-        )
-    raise ValueError(f"unknown provider {settings.provider!r}")
+def build_client(settings: Settings, *, provider=None, model=None, gate=None) -> LLMClient:
+    """Task 7: delegate to the provider registry in gapi.llm (import compat)."""
+    return _llm_build_client(settings, provider=provider, model=model, gate=gate)
 
 
 def main(argv=None, env=None) -> int:
@@ -513,6 +536,8 @@ def main(argv=None, env=None) -> int:
             breaker_fails=settings.breaker_fails,
             outage_backoff_max_s=settings.outage_backoff_max_s,
             injection_words=injection_words,
+            settings=settings,
+            gate=gate,
         )
     except WorkerLockLost as exc:
         print(f"LOCK: {exc}", file=sys.stderr)

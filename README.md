@@ -45,7 +45,7 @@ Fix Pass 6 (H0-H11) complete. Fix Pass 7 (J0-J8) complete:
 - J7: webhook delivery via ThreadPoolExecutor (GAPI_WEBHOOK_CONCURRENCY, only HTTP in
   pool threads, store on calling thread, one in-flight per tenant, retry/dead unchanged).
 - J8: docs/runbook/env finalization (this commit).
-Default provider: ModelRun (`modelrun`), DeepSeek V4.1 Flash 1214 — pricing unverified
+Default provider: Together (`together`), DeepSeek V4.1 Flash 1214 — pricing unverified
 until a live smoke run confirms it (see LIVE_RUNBOOK.md). Provider limits (RPS/TPM/
 concurrency/prompt caching) are unknown; GAPI_LLM_CONCURRENCY=4 is a placeholder.
 No accuracy claim is possible yet: `evals/gold/` is seeded with a clearly

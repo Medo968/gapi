@@ -9,6 +9,7 @@
     "tenant_id": {"type": "string", "minLength": 1, "default": "default"},
     "provider_primary": {"type": "string", "minLength": 1, "default": "together"},
     "model_slug": {"type": "string", "minLength": 1, "default": "deepseek/deepseek-v4.1-flash-1214"},
+    "model_slug_fallback": {"type": ["string", "null"], "default": null},
     "provider_fallback": {"type": ["string", "null"], "default": null},
     "consecutive_errors_before_failover": {"type": "integer", "minimum": 1, "maximum": 100, "default": 5},
     "temperature": {"type": "number", "minimum": 0.0, "maximum": 2.0, "default": 0.0},

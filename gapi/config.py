@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from .llm import DEFAULT_PROVIDER_SLUG
 from .llm import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OPENROUTER_MODEL,
@@ -74,6 +75,7 @@ class Settings:
     breaker_fails: int = 5
     outage_backoff_max_s: int = 900
     webhook_concurrency: int = 4
+    provider_fallback: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -134,7 +136,8 @@ class Settings:
         # provider_only is passed to OpenRouterClient by the worker. Kept in
         # Settings so the CLI and the worker use the same value. The env var
         # name matches llm.resolve_provider_slug().
-        provider_only = env.get("GAPI_PROVIDER_ONLY") or "modelrun"
+        provider_only = env.get("GAPI_PROVIDER_ONLY") or DEFAULT_PROVIDER_SLUG
+        provider_fallback = env.get("GAPI_PROVIDER_FALLBACK") or None
 
         port = _int_env(env, "GAPI_PORT", 8000)
         if not 1 <= port <= 65535:
@@ -264,6 +267,7 @@ class Settings:
             breaker_fails=breaker_fails,
             outage_backoff_max_s=outage_backoff_max_s,
             webhook_concurrency=webhook_concurrency,
+            provider_fallback=provider_fallback,
         )
 
 
