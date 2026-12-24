@@ -71,6 +71,8 @@ def test_resolution_precedence_and_source_map():
     assert resolved.source_map["max_rps"] == "tenant"
     assert resolved.source_map["provider_primary"] == "global"
     assert resolved.source_map["temperature"] == "global"
+    assert resolved.source_map["allow_partial"] == "default"
+    assert resolved.source_map["is_paused"] == "default"
 
 
 def test_two_exam_boxes_isolated_in_same_process():

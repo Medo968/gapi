@@ -296,3 +296,24 @@ Redis/RabbitMQ infrastructure.
   can optionally clear today's counter via
   `POST /admin/exam-boxes/{tenant_id}/{exam_id}/token-usage/reset` (audited as
   `token_usage.reset`).
+
+## Final deployment checklist
+
+- [ ] `GAPI_STORE_PATH` is a **shared Postgres DSN** in multi-node deployments (SQLite is single-node only).
+- [ ] `GAPI_ADMIN_TOKEN` is set to a strong random value.
+- [ ] `GAPI_RESULT_LINK_SECRET` is set to a strong random value.
+- [ ] `GAPI_PROVIDER=openrouter` with `OPENROUTER_API_KEY` set and `GAPI_PROVIDER_ONLY=together` for the Together pin.
+- [ ] `GAPI_PROVIDER_FALLBACK` is set if a secondary provider is available.
+- [ ] Questions source configured: either `GAPI_QUESTIONS` (file-based) or `--questions-from-store` (Task 4)—pick one.
+- [ ] `GAPI_TENANT_AUTH=true`.
+- [ ] Schema migration check: `schema_migrations` has versions **1–14** applied (Task 11 added 13 and 14).
+- [ ] `GAPI_PAUSE_FILE` is configured for emergency stop.
+
+## Smoke test (end-to-end)
+
+1. Check API liveness and readiness: `GET /healthz` (`200`), `GET /readyz` (`200`).
+2. Register an exam box via `POST /v1/exams` and a question via `POST /v1/questions` (with HMAC tenant auth headers).
+3. Submit a test answer via `POST /v1/submissions` and confirm `202` is returned.
+4. Wait for the worker loop to process the row (or check `GET /admin/queue-health` with `X-Admin-Token`).
+5. Fetch the grade via `GET /v1/grades/{submission_id}` and confirm `score`, `item_ids`, `rubric_version`, `provider`, `model`, `prompt_version`, and `tier` are populated.
+

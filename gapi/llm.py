@@ -657,9 +657,6 @@ class UsageRecorder:
         return reply
 
 # ----------------------------------------------------- provider registry (T7) --
-_PROVIDER_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-
-
 def build_client(settings, *, provider=None, model=None, gate=None):
     """Task 7 provider registry. mock/ollama/openrouter are special; any other
     non-empty slug is an OpenRouter pin (provider_only=(slug,)). Never raises

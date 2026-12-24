@@ -148,6 +148,16 @@ def backfill_override(store, cache, override_id: int, *, chunk_size: int = 1000)
     then loops find_grade_submission_ids_for_override with cursor pagination,
     calling backfill_grades_batch for each chunk. Idempotent: re-running a
     completed override is a no-op.
+
+    Design decision (Task 9): backfill is idempotent — each run re-processes
+    all matching grades from the start, and backfill_status == "completed" is
+    the no-op guard. A true cursor-based resume (skip to the last processed
+    submission_id) would require a backfill_cursor column. Not added: at the
+    current scale (thousands to low millions of grades per override),
+    re-process on crash is cheap and correct. If backfill runs become
+    expensive (millions of rows), add a backfill_cursor TEXT column to
+    overrides and resume from there. See docs/DECISIONS.md for the full
+    rationale.
     """
     rec = store.get_override(override_id)
     if rec is None:

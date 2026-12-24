@@ -9,8 +9,9 @@ Resolution precedence:
     exam box override  ->  tenant default  ->  global default
 
 Every resolution returns both the effective ``ExamBoxConfig`` and a
-``source_map`` dict mapping each field name to ``"exam"``, ``"tenant"``, or
-``"global"`` so audit lineage records where every value came from.
+``source_map`` dict mapping each field name to ``"exam"``, ``"tenant"``,
+``"global"``, or ``"default"`` (Pydantic field default when no layer set it)
+so audit lineage records where every value came from.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ DEFAULT_EXAM_BOX_DIR = Path(__file__).resolve().parents[1] / "config" / "exam_bo
 CacheScope = Literal["tenant_isolated", "global_exam"]
 SubjectMode = Literal["general", "math_science", "essay"]
 ItemPolarity = Literal["add", "deduct", "mixed"]
-ConfigLayer = Literal["exam", "tenant", "global"]
+ConfigLayer = Literal["exam", "tenant", "global", "default"]
 
 
 class ExamBoxConfig(BaseModel):
@@ -138,7 +139,7 @@ def resolve_exam_box_config(
             merged[field_name] = global_map[field_name]
             source_map[field_name] = "global"
         else:
-            source_map[field_name] = "global"
+            source_map[field_name] = "default"
 
     if "updated_at" in exam_map:
         merged["updated_at"] = exam_map["updated_at"]
