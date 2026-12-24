@@ -96,3 +96,10 @@ require `X-Admin-Token: <token>` matching `GAPI_ADMIN_TOKEN`. If
 `GAPI_ADMIN_TOKEN` is unset, all `/admin/*` endpoints return `503`. MFA/VPN is
 enforced at the deployment layer (see `deploy/README.md`). Migration 11 adds
 `system_state`, `admin_audit_log`, and `provider_health`.
+
+## Teacher plane (GAPISP v2.0 Task 6B)
+
+Teacher-plane routes live under `/v1/rollups`, `/v1/rollups/distribution`, and
+`/v1/review-queue` (with `POST /v1/review-queue/{submission_id}/override`)
+behind tenant HMAC auth.
+Teacher-plane identity is tenant-scoped today (HMAC auth is per-tenant). Per-teacher authentication/identity is a follow-up; overrides are attributed to `teacher:{tenant_id}` in the audit log.

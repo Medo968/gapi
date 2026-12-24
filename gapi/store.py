@@ -33,6 +33,15 @@ from .tenants import Tenant, tenant_from_row, _UNSET
 
 _AUDIT_LOG_MEMORY_CAP = 10_000
 
+FAILED_FLAGS: frozenset[str] = frozenset({
+    "llm_error",
+    "retry_exhausted",
+    "rejected_by_provider",
+    "attempts_exhausted",
+    "validation_failed",
+    "too_long",
+})
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -382,6 +391,13 @@ class SubmissionStore(Protocol):
     def get_provider_health(self, provider: str | None = None) -> list[dict]: ...
     def queue_health_summary(self, now_iso: str | None = None) -> dict: ...
     def delete_exam_box(self, tenant_id: str, exam_id: str) -> bool: ...
+    def rollup_summary(self, tenant_id: str, *, exam_id: str | None = None,
+                       question_id: str | None = None) -> dict: ...
+    def score_distribution(self, tenant_id: str, question_id: str, *, buckets: int = 10) -> list[dict]: ...
+    def list_review_queue(self, tenant_id: str, *, exam_id: str | None = None,
+                          question_id: str | None = None, limit: int = 100,
+                          after_submission_id: str | None = None) -> list[dict]: ...
+    def get_submission_full(self, submission_id: str) -> dict | None: ...
 
 
 # --------------------------------------------------------- in memory ----
@@ -856,7 +872,9 @@ class InMemorySubmissionStore:
                 "reason": new_reason,
                 "flags": ["teacher_override"],
                 "tier": 0,
+                "status": "auto",
             })
+            self._status[sid] = "auto"
             count += 1
         return count
 
@@ -990,6 +1008,135 @@ class InMemorySubmissionStore:
             "graded_by_tier": graded_by_tier,
             "submissions_per_sec_1m": recent_1m / 60.0,
             "p95_latency_seconds_1h": _percentile_95(latencies),
+        }
+
+    # ------------------------------------------------- Task 6B: teacher ----
+    def rollup_summary(self, tenant_id: str, *, exam_id: str | None = None,
+                       question_id: str | None = None) -> dict:
+        # materialize into rollup tables when latency becomes an issue; Task 8 Redis may take this over.
+        exam_map = {q.question_id: q.exam_id for q in self.list_questions(tenant_id=tenant_id)}
+        allowed_qids: set[str] | None = None
+        if exam_id is not None:
+            allowed_qids = {q.question_id for q in self.list_questions(tenant_id=tenant_id, exam_id=exam_id)}
+            if not allowed_qids:
+                return {
+                    "total_submissions": 0, "queued": 0, "graded": 0,
+                    "in_review": 0, "failed": 0, "by_question": [],
+                }
+        total = queued = graded = in_review = failed = 0
+        by_q: dict[str, dict] = {}
+        for sid, sub in self._submissions.items():
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            if question_id is not None and sub.question_id != question_id:
+                continue
+            if allowed_qids is not None and sub.question_id not in allowed_qids:
+                continue
+            status = self._status.get(sid)
+            total += 1
+            entry = by_q.setdefault(sub.question_id, {
+                "question_id": sub.question_id,
+                "exam_id": exam_map.get(sub.question_id, ""),
+                "submitted": 0,
+                "queued": 0,
+                "graded": 0,
+                "in_review": 0,
+                "failed": 0,
+            })
+            entry["submitted"] += 1
+            if status == "pending":
+                queued += 1
+                entry["queued"] += 1
+            elif status == "auto":
+                graded += 1
+                entry["graded"] += 1
+            elif status == "review":
+                in_review += 1
+                entry["in_review"] += 1
+                g = self._grades.get(sid)
+                if g is not None and (set(g.flags) & FAILED_FLAGS):
+                    failed += 1
+                    entry["failed"] += 1
+        return {
+            "total_submissions": total,
+            "queued": queued,
+            "graded": graded,
+            "in_review": in_review,
+            "failed": failed,
+            "by_question": [by_q[k] for k in sorted(by_q)],
+        }
+
+    def score_distribution(self, tenant_id: str, question_id: str, *, buckets: int = 10) -> list[dict]:
+        if not 1 <= buckets <= 50:
+            raise ValueError(f"buckets must be 1..50, got {buckets}")
+        out = [
+            {
+                "bucket_min": round(i / buckets, 6),
+                "bucket_max": round((i + 1) / buckets, 6),
+                "count": 0,
+            }
+            for i in range(buckets)
+        ]
+        for sid, g in self._grades.items():
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            sub = self._submissions.get(sid)
+            if sub is None or sub.question_id != question_id:
+                continue
+            if g.status not in ("auto", "review") or g.score is None or g.max_score <= 0:
+                continue
+            ratio = max(0.0, min(1.0, float(g.score) / float(g.max_score)))
+            idx = min(buckets - 1, int(ratio * buckets))
+            out[idx]["count"] += 1
+        return out
+
+    def list_review_queue(self, tenant_id: str, *, exam_id: str | None = None,
+                          question_id: str | None = None, limit: int = 100,
+                          after_submission_id: str | None = None) -> list[dict]:
+        allowed_qids: set[str] | None = None
+        if exam_id is not None:
+            allowed_qids = {q.question_id for q in self.list_questions(tenant_id=tenant_id, exam_id=exam_id)}
+            if not allowed_qids:
+                return []
+        sids = sorted(self._submissions.keys())
+        out = []
+        for sid in sids:
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            if self._status.get(sid) != "review":
+                continue
+            sub = self._submissions[sid]
+            if question_id is not None and sub.question_id != question_id:
+                continue
+            if allowed_qids is not None and sub.question_id not in allowed_qids:
+                continue
+            if after_submission_id is not None and sid <= after_submission_id:
+                continue
+            g = self._grades.get(sid)
+            out.append({
+                "submission_id": sub.submission_id,
+                "student_id": sub.student_id,
+                "question_id": sub.question_id,
+                "answer": sub.answer,
+                "hash_form": self._hash_forms.get(sid),
+                "grade": g.model_dump(mode="json") if g is not None else None,
+            })
+            if len(out) >= limit:
+                break
+        return out
+
+    def get_submission_full(self, submission_id: str) -> dict | None:
+        sub = self._submissions.get(submission_id)
+        if sub is None:
+            return None
+        g = self._grades.get(submission_id)
+        return {
+            "submission_id": sub.submission_id,
+            "student_id": sub.student_id,
+            "question_id": sub.question_id,
+            "answer": sub.answer,
+            "hash_form": self._hash_forms.get(submission_id),
+            "grade": g.model_dump(mode="json") if g is not None else None,
         }
 
 # ------------------------------------------------------------- sqlite ----
@@ -1705,9 +1852,13 @@ class SqliteStore:
         item_ids_json = _json.dumps(list(new_item_ids), ensure_ascii=False)
         flags_json = _json.dumps(["teacher_override"], ensure_ascii=False)
         cur = self.conn.execute(
-            "UPDATE grades SET item_ids = ?, score = ?, reason = ?, flags = ?, tier = ? "
+            "UPDATE grades SET item_ids = ?, score = ?, reason = ?, flags = ?, tier = ?, status = ? "
             "WHERE submission_id IN (%s)" % ph,
-            [item_ids_json, new_score, new_reason, flags_json, 0] + list(submission_ids),
+            [item_ids_json, new_score, new_reason, flags_json, 0, "auto"] + list(submission_ids),
+        )
+        self.conn.execute(
+            "UPDATE submissions SET status = ? WHERE submission_id IN (%s)" % ph,
+            ["auto"] + list(submission_ids),
         )
         self.conn.commit()
         return cur.rowcount
@@ -1898,6 +2049,168 @@ class SqliteStore:
             "graded_by_tier": graded_by_tier,
             "submissions_per_sec_1m": recent_1m / 60.0,
             "p95_latency_seconds_1h": _percentile_95(latencies),
+        }
+
+    # ------------------------------------------------- Task 6B: teacher ----
+    def rollup_summary(self, tenant_id: str, *, exam_id: str | None = None,
+                       question_id: str | None = None) -> dict:
+        # materialize into rollup tables when latency becomes an issue; Task 8 Redis may take this over.
+        exam_map = {q.question_id: q.exam_id for q in self.list_questions(tenant_id=tenant_id)}
+        allowed_qids: set[str] | None = None
+        if exam_id is not None:
+            allowed_qids = {q.question_id for q in self.list_questions(tenant_id=tenant_id, exam_id=exam_id)}
+            if not allowed_qids:
+                return {
+                    "total_submissions": 0, "queued": 0, "graded": 0,
+                    "in_review": 0, "failed": 0, "by_question": [],
+                }
+        sql = (
+            "SELECT s.submission_id, s.question_id, s.status, g.flags "
+            "FROM submissions s LEFT JOIN grades g ON s.submission_id = g.submission_id "
+            "WHERE s.tenant_id = ?"
+        )
+        params: list = [tenant_id]
+        if question_id is not None:
+            sql += " AND s.question_id = ?"
+            params.append(question_id)
+        if allowed_qids is not None:
+            ph = ",".join("?" for _ in allowed_qids)
+            sql += f" AND s.question_id IN ({ph})"
+            params.extend(sorted(allowed_qids))
+        rows = self.conn.execute(sql, params).fetchall()
+        total = queued = graded = in_review = failed = 0
+        by_q: dict[str, dict] = {}
+        for _sid, qid, status, flags_json in rows:
+            total += 1
+            entry = by_q.setdefault(qid, {
+                "question_id": qid,
+                "exam_id": exam_map.get(qid, ""),
+                "submitted": 0,
+                "queued": 0,
+                "graded": 0,
+                "in_review": 0,
+                "failed": 0,
+            })
+            entry["submitted"] += 1
+            if status == "pending":
+                queued += 1
+                entry["queued"] += 1
+            elif status == "auto":
+                graded += 1
+                entry["graded"] += 1
+            elif status == "review":
+                in_review += 1
+                entry["in_review"] += 1
+                flags = json.loads(flags_json) if flags_json is not None else []
+                if set(flags) & FAILED_FLAGS:
+                    failed += 1
+                    entry["failed"] += 1
+        return {
+            "total_submissions": total,
+            "queued": queued,
+            "graded": graded,
+            "in_review": in_review,
+            "failed": failed,
+            "by_question": [by_q[k] for k in sorted(by_q)],
+        }
+
+    def score_distribution(self, tenant_id: str, question_id: str, *, buckets: int = 10) -> list[dict]:
+        if not 1 <= buckets <= 50:
+            raise ValueError(f"buckets must be 1..50, got {buckets}")
+        out = [
+            {
+                "bucket_min": round(i / buckets, 6),
+                "bucket_max": round((i + 1) / buckets, 6),
+                "count": 0,
+            }
+            for i in range(buckets)
+        ]
+        rows = self.conn.execute(
+            "SELECT g.score, g.max_score FROM grades g "
+            "JOIN submissions s ON g.submission_id = s.submission_id "
+            "WHERE s.tenant_id = ? AND s.question_id = ? "
+            "AND g.status IN ('auto', 'review') AND g.score IS NOT NULL AND g.max_score > 0",
+            (tenant_id, question_id),
+        ).fetchall()
+        for score, max_score in rows:
+            ratio = max(0.0, min(1.0, float(score) / float(max_score)))
+            idx = min(buckets - 1, int(ratio * buckets))
+            out[idx]["count"] += 1
+        return out
+
+    def list_review_queue(self, tenant_id: str, *, exam_id: str | None = None,
+                          question_id: str | None = None, limit: int = 100,
+                          after_submission_id: str | None = None) -> list[dict]:
+        allowed_qids: set[str] | None = None
+        if exam_id is not None:
+            allowed_qids = {q.question_id for q in self.list_questions(tenant_id=tenant_id, exam_id=exam_id)}
+            if not allowed_qids:
+                return []
+        sql = (
+            "SELECT s.submission_id, s.student_id, s.question_id, s.answer, s.hash_form, "
+            "g.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+            "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+            "FROM submissions s LEFT JOIN grades g ON s.submission_id = g.submission_id "
+            "WHERE s.tenant_id = ? AND s.status = 'review'"
+        )
+        params: list = [tenant_id]
+        if question_id is not None:
+            sql += " AND s.question_id = ?"
+            params.append(question_id)
+        if allowed_qids is not None:
+            ph = ",".join("?" for _ in allowed_qids)
+            sql += f" AND s.question_id IN ({ph})"
+            params.extend(sorted(allowed_qids))
+        if after_submission_id is not None:
+            sql += " AND s.submission_id > ?"
+            params.append(after_submission_id)
+        sql += " ORDER BY s.submission_id ASC LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            grade_dict = None
+            if r[5] is not None:
+                grade_dict = Grade(
+                    submission_id=r[5], item_ids=json.loads(r[6]), score=r[7], max_score=r[8],
+                    reason=r[9], tier=r[10], status=r[11], flags=json.loads(r[12]),
+                    model=r[13], provider=r[14], prompt_version=r[15], rubric_version=r[16],
+                ).model_dump(mode="json")
+            out.append({
+                "submission_id": r[0],
+                "student_id": r[1],
+                "question_id": r[2],
+                "answer": r[3],
+                "hash_form": r[4],
+                "grade": grade_dict,
+            })
+        return out
+
+    def get_submission_full(self, submission_id: str) -> dict | None:
+        r = self.conn.execute(
+            "SELECT s.submission_id, s.student_id, s.question_id, s.answer, s.hash_form, "
+            "g.submission_id, g.item_ids, g.score, g.max_score, g.reason, g.tier, "
+            "g.status, g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+            "FROM submissions s LEFT JOIN grades g ON s.submission_id = g.submission_id "
+            "WHERE s.submission_id = ?",
+            (submission_id,),
+        ).fetchone()
+        if r is None:
+            return None
+        grade_dict = None
+        if r[5] is not None:
+            grade_dict = Grade(
+                submission_id=r[5], item_ids=json.loads(r[6]), score=r[7], max_score=r[8],
+                reason=r[9], tier=r[10], status=r[11], flags=json.loads(r[12]),
+                model=r[13], provider=r[14], prompt_version=r[15], rubric_version=r[16],
+            ).model_dump(mode="json")
+        return {
+            "submission_id": r[0],
+            "student_id": r[1],
+            "question_id": r[2],
+            "answer": r[3],
+            "hash_form": r[4],
+            "grade": grade_dict,
         }
 
 # -------------------------------------------------- factory (P2-17) ------

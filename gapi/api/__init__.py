@@ -481,4 +481,154 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
     from .admin import create_admin_router
     app.include_router(create_admin_router(store, admin_token=admin_token))
 
+    # ---- GAPISP v2.0 Task 6B: Teacher plane (rollups, review queue, override) ----
+
+    def _encode_sub_cursor(submission_id: str) -> str:
+        return base64.urlsafe_b64encode(submission_id.encode("utf-8")).decode("ascii")
+
+    def _decode_sub_cursor(cursor: str) -> str:
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+            if not raw:
+                raise ValueError("empty cursor")
+            return raw
+        except Exception:
+            raise HTTPException(status_code=400, detail="malformed cursor")
+
+    @app.get("/v1/rollups")
+    def get_rollups(
+        exam_id: str | None = None,
+        question_id: str | None = None,
+        tenant: Tenant = Depends(_current_tenant),
+    ):
+        return store.rollup_summary(tenant.tenant_id, exam_id=exam_id, question_id=question_id)
+
+    @app.get("/v1/rollups/distribution")
+    def get_rollup_distribution(
+        question_id: str | None = None,
+        buckets: int = 10,
+        tenant: Tenant = Depends(_current_tenant),
+    ):
+        if not question_id or not question_id.strip():
+            raise HTTPException(status_code=400, detail="question_id is required")
+        if not 1 <= buckets <= 50:
+            raise HTTPException(status_code=400, detail="buckets must be 1..50")
+        return {
+            "question_id": question_id,
+            "buckets": store.score_distribution(tenant.tenant_id, question_id, buckets=buckets),
+        }
+
+    @app.get("/v1/review-queue")
+    def get_review_queue(
+        exam_id: str | None = None,
+        question_id: str | None = None,
+        limit: int = 100,
+        cursor: str | None = None,
+        tenant: Tenant = Depends(_current_tenant),
+    ):
+        if not 1 <= limit <= 1000:
+            raise HTTPException(status_code=400, detail="limit must be 1..1000")
+        after_sid = _decode_sub_cursor(cursor) if cursor else None
+        rows = store.list_review_queue(
+            tenant.tenant_id,
+            exam_id=exam_id,
+            question_id=question_id,
+            limit=limit + 1,
+            after_submission_id=after_sid,
+        )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        next_cursor = _encode_sub_cursor(rows[-1]["submission_id"]) if has_more and rows else None
+        return {"items": rows, "next_cursor": next_cursor, "has_more": has_more}
+
+    @app.get("/v1/review-queue/{submission_id}")
+    def get_review_queue_item(submission_id: str, tenant: Tenant = Depends(_current_tenant)):
+        stored_id = namespaced(tenant.tenant_id, submission_id) if tenant_auth else submission_id
+        full = store.get_submission_full(stored_id)
+        if full is None:
+            raise HTTPException(status_code=404, detail="submission not found")
+        return full
+
+    @app.post("/v1/review-queue/{submission_id}/override")
+    def override_review_item(
+        submission_id: str,
+        payload: dict,
+        tenant: Tenant = Depends(_current_tenant),
+    ):
+        # Teacher-plane identity is tenant-scoped today (HMAC auth is per-tenant).
+        # Per-teacher authentication/identity is a follow-up; overrides are
+        # attributed to teacher:{tenant_id} in the audit log.
+        from ..config import Settings
+        from ..overrides import apply_override
+        from ..prompts import PROMPT_VERSION
+        from ..store import open_cache
+
+        item_ids = payload.get("item_ids")
+        reason = payload.get("reason")
+        if not isinstance(item_ids, list) or not all(isinstance(x, str) for x in item_ids):
+            raise HTTPException(status_code=400, detail="item_ids must be a list of strings")
+        if not isinstance(reason, str) or not reason.strip():
+            raise HTTPException(status_code=400, detail="reason must be a non-empty string")
+
+        stored_id = namespaced(tenant.tenant_id, submission_id) if tenant_auth else submission_id
+        full = store.get_submission_full(stored_id)
+        if full is None:
+            raise HTTPException(status_code=404, detail="submission not found")
+        if full["hash_form"] is None:
+            raise HTTPException(
+                status_code=409,
+                detail="cannot override: submission has no hash_form (pre-migration-10 row)",
+            )
+        question = store.get_question(tenant.tenant_id, full["question_id"]) if hasattr(store, "get_question") else None
+        if question is None:
+            raise HTTPException(status_code=404, detail="question not registered")
+
+        known_ids = set(question.item_ids)
+        unknown = [x for x in item_ids if x not in known_ids]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"unknown item_ids: {unknown}")
+
+        exam_box = store.get_exam_box(tenant.tenant_id, question.exam_id) if hasattr(store, "get_exam_box") else None
+        grade_dict = full.get("grade")
+        if grade_dict is not None:
+            model = grade_dict["model"]
+            provider = grade_dict["provider"]
+            prompt_version = grade_dict["prompt_version"]
+        elif exam_box is not None:
+            model = exam_box.model_slug
+            provider = exam_box.provider_primary
+            prompt_version = PROMPT_VERSION
+        else:
+            env_settings = Settings.from_env()
+            model = env_settings.model
+            provider = env_settings.provider
+            prompt_version = PROMPT_VERSION
+
+        scope = exam_box.effective_cache_scope_value() if exam_box is not None else None
+        # Audit is written by apply_override (Task 9); do not write a duplicate entry here.
+        result = apply_override(
+            store,
+            open_cache(store),
+            question,
+            hash_form=full["hash_form"],
+            item_ids=item_ids,
+            teacher_id=f"teacher:{tenant.tenant_id}",
+            reason=reason.strip(),
+            model=model,
+            provider=provider,
+            prompt_version=prompt_version,
+            scope=scope,
+            trigger_backfill=True,
+            tenant_id=tenant.tenant_id,
+        )
+        updated_grade = store.get_grade(stored_id)
+        return {
+            "override_id": result.override_id,
+            "cache_key": result.cache_key,
+            "cache_updated": result.cache_updated,
+            "backfill_status": result.backfill_status,
+            "backfill_total": result.backfill_total,
+            "grade": updated_grade.model_dump(mode="json") if updated_grade is not None else None,
+        }
+
     return app
