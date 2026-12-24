@@ -261,3 +261,38 @@ Redis/RabbitMQ infrastructure.
   grade.
 - **New/changed env vars**: `GAPI_WORKER_FETCH` default lowered from `20000` to
   `500`; added `GAPI_CLAIM_TTL_S` (default `600`) and optional `GAPI_WORKER_ID`.
+
+## Student result links (Task 11)
+
+- **New env var**: `GAPI_RESULT_LINK_SECRET`. Required for both minting and
+  verification; if unset, `POST /v1/students/{submission_id}/result-link` and
+  `GET /v1/student-results/{raw_token}` return `503`.
+- **Token format & HMAC binding**:
+  `base64url(nonce_16_bytes) + "." + base64url(hmac_sha256(secret, nonce + "\n" + submission_id + "\n" + tenant_id))`.
+  The database (`student_result_tokens`, Migration 13) stores only
+  `sha256(raw_token)` in `token_hash` — raw tokens are returned once at mint
+  time and are never logged or exposed on `/admin/result-links`.
+- **Defense in depth**: verification checks the hashed DB row (existence,
+  revocation, expiry) **and** recomputes the HMAC binding over
+  `(nonce, submission_id, tenant_id)` with `hmac.compare_digest`. Invalid,
+  expired, and revoked tokens all return the same `404` response body.
+- **Rate limiting**: minting (`10/min/tenant`) and fetching
+  (`1 req / 2s / token_hash`) are enforced in-memory per worker process.
+
+## Per-exam daily token budget & auto-pause (Task 11)
+
+- Migration 14 adds `exam_token_usage (tenant_id, exam_id, day, tokens_used,
+  last_updated)` as the source of truth for daily per-exam token usage in UTC
+  (`YYYY-MM-DD`). `ExamBoxConfig.tokens_used_today` is retained as a display
+  snapshot.
+- When `exam_box.daily_token_budget > 0` and `tokens_used >= daily_token_budget`,
+  the worker raises `ExamBudgetExceeded` (subclass of `BudgetExceeded`), stops
+  processing that exam box for the pass (other exams continue), and **auto-pauses**
+  the exam box (`is_paused = True`).
+- **Manual resume required**: day rollover resets `exam_token_usage` for the new
+  UTC day to `0`, but does **not** automatically unpause an auto-paused exam box.
+  An operator must resume via `POST /admin/pause` with
+  `{"scope": "exam", "tenant_id": ..., "exam_id": ..., "paused": false}`, and
+  can optionally clear today's counter via
+  `POST /admin/exam-boxes/{tenant_id}/{exam_id}/token-usage/reset` (audited as
+  `token_usage.reset`).

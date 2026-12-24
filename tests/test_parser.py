@@ -9,6 +9,8 @@ Written before the implementation. SYNTHETIC plumbing data only (rule 6).
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from gapi.normalize import normalize
@@ -216,7 +218,7 @@ def test_round_trip_prompt_parse_score(make_question):
     q = make_question("text")
     answers = [normalize(a, q)[0] for a in ("first answer", "second answer")]
     payload = build_payload(q, answers)
-    assert payload.endswith("2|" + "\u27e6" + "second answer" + "\u27e7" + "\n")
+    assert re.search(r"2\|<(ans_[0-9a-f]+)>second answer</\1>\n$", payload)
 
     r = parse_reply("1|R1\n2|-", q, 2)
     assert r.retry == ()

@@ -25,7 +25,7 @@ from gapi.worker import run_once
 
 pytestmark = pytest.mark.synthetic
 
-_INDEX_LINE = re.compile(r"^(\d+)\|\u27e6", re.MULTILINE)
+_INDEX_LINE = re.compile(r"^(\d+)\|<ans_[a-z0-9_]+>", re.MULTILINE)
 
 
 def _subs(n, qid="Q1", prefix="s"):
@@ -60,10 +60,10 @@ class _SlowClient:
                 self.inflight -= 1
 
 
-def _run(q, subs, client, concurrency, on_grade=None, budget=None, cache=None):
+def _run(q, subs, client, concurrency, on_grade=None, budget=None, cache=None, shuffle_seed=None):
     pipe = Pipeline(
         q, client, model="mock", provider="mock", cache=cache,
-        config=PipelineConfig(batch_size=20, concurrency=concurrency),
+        config=PipelineConfig(batch_size=20, concurrency=concurrency, shuffle_seed=shuffle_seed),
         budget=budget,
     )
     return pipe.grade(subs, on_grade=on_grade)
@@ -134,8 +134,8 @@ class _RetryClient:
 def test_h7_parser_retry_through_pool_equals_serial(make_question):
     q = make_question("text", question_id="Q1")
     subs = _subs(40)
-    serial = _run(q, subs, _RetryClient(), 1)
-    conc = _run(q, subs, _RetryClient(), 4)
+    serial = _run(q, subs, _RetryClient(), 1, shuffle_seed=42)
+    conc = _run(q, subs, _RetryClient(), 4, shuffle_seed=42)
     assert [g.model_dump() for g in conc] == [g.model_dump() for g in serial]
     assert any("retried" in g.flags for g in conc)
 

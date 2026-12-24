@@ -79,6 +79,7 @@ class Settings:
     provider_fallback: str | None = None
     claim_ttl_s: int = 600
     worker_id: str | None = None
+    result_link_secret: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -189,6 +190,7 @@ class Settings:
             raise ConfigError(f"auth_skew_s must be > 0, got {auth_skew_s}")
         metrics_token = env.get("GAPI_METRICS_TOKEN") or None
         admin_token = env.get("GAPI_ADMIN_TOKEN") or None
+        result_link_secret = env.get("GAPI_RESULT_LINK_SECRET") or None
         pause_file = env.get("GAPI_PAUSE_FILE") or None
         run_token_cap = _int_env(env, "GAPI_RUN_TOKEN_CAP", 0)
         if run_token_cap < 0:
@@ -279,6 +281,7 @@ class Settings:
             provider_fallback=provider_fallback,
             claim_ttl_s=claim_ttl_s,
             worker_id=worker_id,
+            result_link_secret=result_link_secret,
         )
 
 

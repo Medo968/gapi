@@ -17,7 +17,7 @@ from gapi.schema import Submission
 pytestmark = pytest.mark.synthetic
 
 QID = "SYNTHETIC-Q1"
-_ANSWER_LINE = re.compile(r"^(\d+)\|\u27e6", re.MULTILINE)
+_ANSWER_LINE = re.compile(r"^(\d+)\|<ans_[a-z0-9_]+>", re.MULTILINE)
 
 
 def _subs(n, answer_fn=None):

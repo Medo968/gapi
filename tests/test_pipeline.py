@@ -15,6 +15,7 @@ from gapi.hashing import question_cache_key
 from gapi.llm import LLMError, LLMReply, TokenUsage
 from gapi.normalize import normalize
 from gapi.pipeline import Pipeline, PipelineConfig
+from gapi.prompts import PROMPT_VERSION
 from gapi.router import RoutingConfig, load_injection_words, routing_config_from_question
 from gapi.schema import Submission
 
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.synthetic
 
 QID = "SYNTHETIC-Q1"
 LLM = {"model": "mock", "provider": "mock"}
-_ANSWER_LINE = re.compile(r"^(\d+)\|\u27e6", re.MULTILINE)
+_ANSWER_LINE = re.compile(r"^(\d+)\|<ans_[a-z0-9_]+>", re.MULTILINE)
 
 
 class ScriptedClient:
@@ -147,10 +148,12 @@ def test_only_the_invalid_answer_is_retried(make_question):
     grades = p.grade(subs(20))
     assert p.calls == 2
     assert sum(1 for line in client.prompts[1].split("\n") if _ANSWER_LINE.match(line)) == 1
-    assert grades[2].tier == 2
-    assert "retried" in grades[2].flags
-    assert grades[0].tier == 2
-    assert "retried" not in grades[0].flags
+    retried = [g for g in grades if "retried" in g.flags]
+    not_retried = [g for g in grades if "retried" not in g.flags]
+    assert len(retried) == 1
+    assert retried[0].tier == 2
+    assert len(not_retried) == 19
+    assert all(g.tier == 2 for g in not_retried)
 
 
 def test_still_failing_after_one_retry_is_tier_3_review(make_question):
@@ -223,7 +226,7 @@ def test_override_updates_every_grade_with_that_key(make_question):
     p = _pipeline(q, ScriptedClient([full]))
     p.grade(subs(25, lambda i: "same answer"))
     _, hf = normalize("same answer", q)
-    key = question_cache_key(q, hf, prompt_version="p1", **LLM)
+    key = question_cache_key(q, hf, prompt_version=PROMPT_VERSION, **LLM)
     changed = p.apply_teacher_override(key, ["R1"], teacher_id="T-9", reason="re-marked by hand")
     assert changed == 25
     assert all(g.score == 1.0 and g.item_ids == ["R1"] for g in p.grades)
@@ -237,7 +240,7 @@ def test_override_logs_who_when_why(make_question):
     p = _pipeline(q, ScriptedClient([full]), clock=lambda: fixed)
     p.grade(subs(20, lambda i: "same answer"))
     _, hf = normalize("same answer", q)
-    key = question_cache_key(q, hf, prompt_version="p1", **LLM)
+    key = question_cache_key(q, hf, prompt_version=PROMPT_VERSION, **LLM)
     p.apply_teacher_override(key, [], teacher_id="T-9", reason="answer is off-topic")
     rec = p.override_log[-1]
     assert rec["teacher_id"] == "T-9"
@@ -260,7 +263,7 @@ def test_override_score_is_computed_not_typed(make_question):
     p = _pipeline(q, ScriptedClient([full]))
     p.grade(subs(20, lambda i: "same answer"))
     _, hf = normalize("same answer", q)
-    key = question_cache_key(q, hf, prompt_version="p1", **LLM)
+    key = question_cache_key(q, hf, prompt_version=PROMPT_VERSION, **LLM)
     p.apply_teacher_override(key, ["R2"], teacher_id="T-9", reason="only second item met")
     assert p.grades[0].score == 0.5
     assert p.grades[0].max_score == 1.5
@@ -272,7 +275,7 @@ def test_override_applies_to_later_runs(make_question):
     p = _pipeline(q, ScriptedClient([full]), cache=cache)
     p.grade(subs(20, lambda i: "same answer"))
     _, hf = normalize("same answer", q)
-    key = question_cache_key(q, hf, prompt_version="p1", **LLM)
+    key = question_cache_key(q, hf, prompt_version=PROMPT_VERSION, **LLM)
     p.apply_teacher_override(key, ["R1"], teacher_id="T-9", reason="re-marked")
     later = _pipeline(q, ScriptedClient([full]), cache=cache)
     later._overrides = p._overrides
@@ -476,7 +479,7 @@ def test_teacher_override_is_tier_0(make_question):
     p = _pipeline(q, ScriptedClient([full]))
     p.grade(subs(20, lambda i: "same answer"))
     _, hf = normalize("same answer", q)
-    key = question_cache_key(q, hf, prompt_version="p1", model="mock", provider="mock")
+    key = question_cache_key(q, hf, prompt_version=PROMPT_VERSION, model="mock", provider="mock")
     p.apply_teacher_override(key, ["R1"], teacher_id="T-9", reason="re-marked")
     assert all(g.tier == 0 and "teacher_override" in g.flags for g in p.grades)
 

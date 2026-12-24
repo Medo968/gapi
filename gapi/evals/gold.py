@@ -268,11 +268,11 @@ def make_echo_client(question: Question, entries: Sequence[GoldEntry]) -> LLMCli
         grader, _ = normalize(entry.answer_text, question)
         lookup[grader] = ",".join(entry.expected_item_ids) or "-"
 
-    line_re = re.compile(r"^(\d+)\|\u27e6(.*?)\u27e7$", re.MULTILINE)
+    line_re = re.compile(r"^(\d+)\|<(ans_[0-9a-f]+)>(.*?)</\2>$", re.MULTILINE)
 
     def _respond(prompt: str) -> str:
         out: list[str] = []
-        for idx, body in line_re.findall(prompt):
+        for idx, _tag, body in line_re.findall(prompt):
             out.append(f"{idx}|{lookup.get(body, '-')}")
         return "\n".join(out)
 

@@ -103,7 +103,7 @@ def test_two_exam_boxes_isolated_in_same_process():
         def _resp(prompt: str) -> str:
             store_list.append(prompt)
             import re
-            idxs = re.findall(r"^(\d+)\|\u27e6", prompt, re.MULTILINE)
+            idxs = re.findall(r"^(\d+)\|<ans_[a-z0-9_]+>", prompt, re.MULTILINE)
             return "\n".join(f"{i}|R1" for i in idxs)
         return MockClient(responder=_resp)
 
@@ -144,8 +144,8 @@ def test_two_exam_boxes_isolated_in_same_process():
     assert len(seen_prompts_a) == 2
     assert len(seen_prompts_b) == 1
     # Uncached provider caps calibration examples at <= 8
-    cal_lines_a = [ln for ln in seen_prompts_a[0].splitlines() if ln.startswith("\u27e6") and " -> " in ln]
-    cal_lines_b = [ln for ln in seen_prompts_b[0].splitlines() if ln.startswith("\u27e6") and " -> " in ln]
+    cal_lines_a = [ln for ln in seen_prompts_a[0].splitlines() if ln.startswith("<ans_") and " -> " in ln]
+    cal_lines_b = [ln for ln in seen_prompts_b[0].splitlines() if ln.startswith("<ans_") and " -> " in ln]
     assert len(cal_lines_a) == 8
     # Cached provider keeps all 25 calibration examples
     assert len(cal_lines_b) == 25

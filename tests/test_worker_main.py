@@ -203,7 +203,7 @@ def test_build_client_mock_honours_mode():
     # out of the prompt -- so the test prompt must include them.
     s = Settings.from_env({"GAPI_PROVIDER": "mock", "GAPI_MOCK_MODE": "full"})
     c = build_client(s)
-    prompt = "- R1 [1] first item\n- R2 [0.5] second item\n1|\u27e6x\u27e7"
+    prompt = "- R1 [1] first item\n- R2 [0.5] second item\n1|<ans_0123abcd>x</ans_0123abcd>"
     reply = c.complete(prompt)
     assert "R1" in reply.text
 

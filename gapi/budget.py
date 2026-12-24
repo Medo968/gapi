@@ -5,6 +5,11 @@ class BudgetExceeded(Exception):
     """Raised when the run token cap is reached."""
     pass
 
+
+class ExamBudgetExceeded(BudgetExceeded):
+    """Task 11: raised when a per-exam-box daily token budget is exhausted."""
+    pass
+
 class Budget:
     """Tracks total tokens consumed across a run.
 

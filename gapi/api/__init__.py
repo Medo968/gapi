@@ -75,7 +75,7 @@ def _decode_cursor(cursor):
     except Exception:
         raise HTTPException(status_code=400, detail="malformed cursor")
 
-def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, require_registered_questions=False, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None, admin_token: str | None = None) -> FastAPI:
+def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics=None, max_request_bytes=None, max_answer_chars=None, known_question_ids=None, require_registered_questions=False, tenant_auth=False, auth_skew_s=300, metrics_token=None, pause_file=None, clock=None, admin_token: str | None = None, result_link_secret: str | None = None) -> FastAPI:
     """Build the FastAPI app around a SubmissionStore.
 
     Every endpoint is a thin wrapper: enqueue is idempotent, reads are
@@ -480,6 +480,15 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
 
     from .admin import create_admin_router
     app.include_router(create_admin_router(store, admin_token=admin_token))
+
+    from .result_links import create_result_links_router
+    app.include_router(create_result_links_router(
+        store,
+        current_tenant=_current_tenant,
+        result_link_secret=result_link_secret,
+        tenant_auth=tenant_auth,
+        clock=clock,
+    ))
 
     # ---- GAPISP v2.0 Task 6B: Teacher plane (rollups, review queue, override) ----
 

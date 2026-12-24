@@ -78,7 +78,7 @@ _CONJ_PREFIXES = ("\u0648", "\u0641")
 # (1|R1, 1|-). Bare "R1," and "1|" alone flagged honest prose like
 # "R1, R2 are resistors" and "the value 2|x| + 1".
 _FORGED_ITEM_RE = re.compile(r"R\d+(?:,R\d+)+|R\d+\s*\|", re.IGNORECASE)
-_FORGED_LINE_RE = re.compile(r"\d+\s*\|\s*(?:R\d+|-(?!\w))")
+_FORGED_LINE_RE = re.compile(r"\d+\s*\|\s*(?:R\d+|-(?!\w))", re.IGNORECASE)
 
 
 def _tokens(text: str) -> list[str]:

@@ -38,7 +38,7 @@ from .llm import (
     ProviderUnavailable,
     build_client as _llm_build_client,
 )
-from .budget import Budget, BudgetExceeded
+from .budget import Budget, BudgetExceeded, ExamBudgetExceeded
 from .llm_gate import LLMGate
 from .observability import configure_logging
 from .pipeline import Paused, Pipeline, PipelineConfig
@@ -223,7 +223,15 @@ def run_once(
 
     pause_check = (lambda: os.path.exists(pause_file)) if pause_file else None
 
-    def _make_pipe(q: Question, cli: LLMClient, *, q_model, q_provider, q_breaker, eb) -> Pipeline:
+    def _make_pipe(q: Question, cli: LLMClient, *, q_model, q_provider, q_breaker, eb, budget_eb, today: str) -> Pipeline:
+        q_tenant = getattr(q, "tenant_id", "default")
+        usage_hook = None
+        if hasattr(store, "add_exam_token_usage"):
+            usage_hook = lambda tokens, _t=q_tenant, _e=q.exam_id, _d=today: store.add_exam_token_usage(_t, _e, _d, tokens)
+        budget_check = None
+        if budget_eb is not None and budget_eb.daily_token_budget > 0 and hasattr(store, "get_exam_token_usage"):
+            cap = budget_eb.daily_token_budget
+            budget_check = lambda _t=q_tenant, _e=q.exam_id, _d=today, _c=cap: store.get_exam_token_usage(_t, _e, _d) >= _c
         return Pipeline(
             q, cli,
             model=q_model, provider=q_provider,
@@ -237,6 +245,8 @@ def run_once(
                                   routing=routing_config_from_question(q, injection_words=injection_words)),
             budget=budget,
             pause_check=pause_check,
+            usage_hook=usage_hook,
+            budget_check=budget_check,
         )
 
     def _try_canary(q: Question, cli: LLMClient) -> bool:
@@ -295,24 +305,50 @@ def run_once(
                     }))
             _flush_buffer(buffer, store)
 
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _auto_pause_exam(budget_eb, used_today: int) -> None:
+        if budget_eb is None or not hasattr(store, "upsert_exam_box"):
+            return
+        logger.warning(
+            "worker: exam %s/%s daily token budget exhausted (%d/%d); auto-pausing exam box",
+            budget_eb.tenant_id, budget_eb.exam_id, used_today, budget_eb.daily_token_budget,
+        )
+        store.upsert_exam_box(
+            budget_eb.model_copy(update={"is_paused": True, "tokens_used_today": used_today})
+        )
+        paused_exam_boxes.add((budget_eb.tenant_id, budget_eb.exam_id))
+
     for qid in sorted(questions):
         question = questions[qid]
-        if (getattr(question, "tenant_id", "default"), question.exam_id) in paused_exam_boxes:
+        q_tenant = getattr(question, "tenant_id", "default")
+        if (q_tenant, question.exam_id) in paused_exam_boxes:
             logger.info(
                 "worker: exam box %s/%s is paused; skipping question %s",
-                getattr(question, "tenant_id", "default"), question.exam_id, qid,
+                q_tenant, question.exam_id, qid,
             )
             continue
         eb = None
         if settings is not None and hasattr(store, "get_exam_box"):
-            eb = store.get_exam_box(getattr(question, "tenant_id", "default"), question.exam_id)
+            eb = store.get_exam_box(q_tenant, question.exam_id)
+        budget_eb = eb if eb is not None else (
+            store.get_exam_box(q_tenant, question.exam_id)
+            if hasattr(store, "get_exam_box")
+            else None
+        )
+        if budget_eb is not None and budget_eb.daily_token_budget > 0 and hasattr(store, "get_exam_token_usage"):
+            used_today = store.get_exam_token_usage(q_tenant, question.exam_id, today)
+            if used_today >= budget_eb.daily_token_budget:
+                _auto_pause_exam(budget_eb, used_today)
+                continue
         q_model = eb.model_slug if eb is not None else model
         q_provider = eb.provider_primary if eb is not None else provider
         q_breaker = eb.consecutive_errors_before_failover if eb is not None else breaker_fails
         failed_over = False
         client = None
         after_id = 0
-        while True:
+        exam_budget_hit = False
+        while not exam_budget_hit:
             if pause_check is not None and pause_check():
                 if not pause_logged:
                     logger.warning("worker: pause file present; no new batches dispatched")
@@ -364,8 +400,12 @@ def run_once(
             remaining = subs
             try:
                 while remaining:
-                    pipe = _make_pipe(question, client, q_model=q_model,
-                                      q_provider=q_provider, q_breaker=q_breaker, eb=eb)
+                    pipe = _make_pipe(
+                        question, client,
+                        q_model=q_model, q_provider=q_provider,
+                        q_breaker=q_breaker, eb=eb,
+                        budget_eb=budget_eb, today=today,
+                    )
                     buffer.cache_flush = pipe.flush_cache
                     try:
                         pipe.grade(remaining, on_grade=on_grade)
@@ -376,6 +416,16 @@ def run_once(
                         hf = pipe.hash_forms_by_submission()
                         if hf and hasattr(store, "set_submission_hash_forms"):
                             store.set_submission_hash_forms(hf)
+                    except ExamBudgetExceeded:
+                        _flush_buffer(buffer, store)
+                        used_today = (
+                            store.get_exam_token_usage(q_tenant, question.exam_id, today)
+                            if hasattr(store, "get_exam_token_usage")
+                            else 0
+                        )
+                        _auto_pause_exam(budget_eb, used_today)
+                        exam_budget_hit = True
+                        break
                     except ProviderUnavailable as exc:
                         _flush_buffer(buffer, store)
                         fb = None
@@ -437,6 +487,11 @@ def run_once(
                 _flush_buffer(buffer, store)
                 if claimed_ids and hasattr(store, "release_claims"):
                     store.release_claims(claimed_ids, active_worker_id)
+            if not exam_budget_hit and budget_eb is not None and budget_eb.daily_token_budget > 0 and hasattr(store, "get_exam_token_usage"):
+                used_today = store.get_exam_token_usage(q_tenant, question.exam_id, today)
+                if used_today >= budget_eb.daily_token_budget:
+                    _auto_pause_exam(budget_eb, used_today)
+                    exam_budget_hit = True
 
             if transient:
                 all_transient.extend(transient)

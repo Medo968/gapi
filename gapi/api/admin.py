@@ -278,4 +278,74 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
         items = store.list_dead_letter(tenant_id=tenant_id, limit=limit)
         return {"items": items, "count": store.get_dead_letter_count()}
 
+    # ------------------------------------------------------ result links ----
+    @router.get("/result-links")
+    def list_result_links_admin(
+        tenant_id: str | None = Query(default=None),
+        submission_id: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=1000),
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        tokens = store.list_student_result_tokens(
+            tenant_id=tenant_id,
+            submission_id=submission_id,
+            limit=limit,
+        )
+        return {"tokens": tokens}
+
+    # ------------------------------------------------------- token usage ----
+    @router.get("/exam-boxes/{tenant_id}/{exam_id}/token-usage")
+    def get_exam_token_usage_admin(
+        tenant_id: str,
+        exam_id: str,
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        eb = store.get_exam_box(tenant_id, exam_id)
+        if eb is None:
+            raise HTTPException(status_code=404, detail="exam box not found")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        used = store.get_exam_token_usage(tenant_id, exam_id, today)
+        return {
+            "tenant_id": tenant_id,
+            "exam_id": exam_id,
+            "today": today,
+            "used_today": used,
+            "daily_token_budget": eb.daily_token_budget,
+        }
+
+    @router.post("/exam-boxes/{tenant_id}/{exam_id}/token-usage/reset")
+    def reset_exam_token_usage_admin(
+        tenant_id: str,
+        exam_id: str,
+        actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        eb = store.get_exam_box(tenant_id, exam_id)
+        if eb is None:
+            raise HTTPException(status_code=404, detail="exam box not found")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        before = store.get_exam_token_usage(tenant_id, exam_id, today)
+        if hasattr(store, "reset_exam_token_usage"):
+            store.reset_exam_token_usage(tenant_id, exam_id, today)
+        else:
+            store.add_exam_token_usage(tenant_id, exam_id, today, -before)
+        after = {"today": today, "used_today": 0}
+        store.append_audit_entry(
+            actor=actor,
+            action="token_usage.reset",
+            target_type="exam_box",
+            target_id=f"{tenant_id}/{exam_id}",
+            tenant_id=tenant_id,
+            before={"today": today, "used_today": before},
+            after=after,
+        )
+        return {
+            "tenant_id": tenant_id,
+            "exam_id": exam_id,
+            "today": today,
+            "used_today": 0,
+            "daily_token_budget": eb.daily_token_budget,
+        }
+
     return router

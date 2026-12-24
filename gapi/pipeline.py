@@ -18,19 +18,20 @@ key, refresh the cache, apply to later runs, and log who / when / why.
 from __future__ import annotations
 
 import logging
+import random
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
 
-from .budget import BudgetExceeded
+from .budget import BudgetExceeded, ExamBudgetExceeded
 from .cache import CacheStore, InMemoryCache, restamp
 from .hashing import question_cache_key
 from .llm import LLMClient, LLMError, LLMFatalError, LLMReply, ProviderUnavailable
 from .normalize import normalize
 from .parser import parse_reply
-from .prompts import PROMPT_VERSION, build_payload
+from .prompts import PROMPT_VERSION, build_payload_with_tag
 from .router import RoutingConfig, route
 from .scoring import awarded_items, forced_zero_reason, reason_text, score_answer, score_items
 from .schema import Grade, Question, Submission
@@ -54,6 +55,7 @@ class PipelineConfig:
     concurrency: int = 1
     breaker_fails: int = 0
     pass_state: Any = None
+    shuffle_seed: int | None = None
 
     def __post_init__(self):
         if not 0 <= self.breaker_fails <= 1000:
@@ -89,6 +91,8 @@ class Pipeline:
         pause_check: Callable[[], bool] | None = None,
         exam_box: Any = None,
         config_source_map: dict[str, str] | None = None,
+        usage_hook: Callable[[int], None] | None = None,
+        budget_check: Callable[[], bool] | None = None,
     ):
         if not model or not provider:
             raise ValueError("model and provider are required for cache keying")
@@ -104,6 +108,8 @@ class Pipeline:
         self._pause_check = pause_check
         self.exam_box = exam_box
         self.config_source_map = dict(config_source_map) if config_source_map else {}
+        self._usage_hook = usage_hook
+        self._budget_check = budget_check
         self._breaker_tripped = False
 
         self.calls = 0
@@ -123,8 +129,17 @@ class Pipeline:
             self.pass_state = _Dummy()
         
         self._consecutive_failures = 0
+        self._rng = (
+            random.Random(self.config.shuffle_seed)
+            if self.config.shuffle_seed is not None
+            else random.SystemRandom()
+        )
 
     # -- helpers -------------------------------------------------------------
+    def _shuffle_batch(self, items: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+        shuffled = list(items)
+        self._rng.shuffle(shuffled)
+        return shuffled
     def _effective_scope(self) -> str | None:
         if self.exam_box is None:
             return None
@@ -219,20 +234,24 @@ class Pipeline:
     # -- batching ------------------------------------------------------------
     def _prepare_payload(self, items: list[tuple[str, str, str]]) -> str:
         """Build the prompt and enforce the run token cap (calling thread)."""
-        payload = build_payload(
+        payload, _tag = build_payload_with_tag(
             self.question,
             [g for _, g, _ in items],
             calibration_limit=self._effective_calibration_limit(),
         )
         if self.budget is not None and getattr(self.budget, 'cap', 0) > 0 and getattr(self.budget, 'used', 0) >= self.budget.cap:
             raise BudgetExceeded("run token cap reached")
+        if self._budget_check is not None and self._budget_check():
+            raise ExamBudgetExceeded("exam daily token budget exhausted")
         return payload
 
     def _record_usage(self, reply) -> None:
+        usage = getattr(reply, 'usage', None)
+        tokens = getattr(usage, 'total_tokens', 0) or 0
         if self.budget is not None:
-            usage = getattr(reply, 'usage', None)
-            tokens = getattr(usage, 'total_tokens', 0) or 0
             self.budget.record(tokens)
+        if self._usage_hook is not None and tokens > 0:
+            self._usage_hook(tokens)
 
     def _complete_only(self, payload: str) -> LLMReply:
         """The ONLY code that runs in a pool thread: the network call itself."""
@@ -337,6 +356,7 @@ class Pipeline:
         """Serial path (concurrency=1): exactly the old recursive behaviour."""
         if self._pause_check is not None and self._pause_check():
             raise Paused("pause requested; stopping dispatch")
+        items = self._shuffle_batch(items)
         payload = self._prepare_payload(items)
         try:
             reply = self.client.complete(payload)
@@ -387,6 +407,7 @@ class Pipeline:
                         paused = True
                         break
                     root, items, attempt = queue.popleft()
+                    items = self._shuffle_batch(items)
                     try:
                         payload = self._prepare_payload(items)
                     except BudgetExceeded as exc:

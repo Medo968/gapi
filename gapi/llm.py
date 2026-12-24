@@ -29,7 +29,7 @@ logger = logging.getLogger("gapi.llm")
 
 DEFAULT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-_ANSWER_LINE = re.compile(r"^(\d+)\|\u27e6", re.MULTILINE)
+_ANSWER_LINE = re.compile(r"^(\d+)\|<ans_[a-z0-9_]+>", re.MULTILINE)
 _ITEM_LINE = re.compile(r"^- ([RP]\d+)(?:\|[+-]|\s+\[)", re.MULTILINE)
 
 

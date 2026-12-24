@@ -252,6 +252,40 @@ def _migration_12_pg(cur) -> None:
     )
 
 
+def _migration_13_pg(cur) -> None:
+    """Task 11: student_result_tokens table (stores sha256 token_hash only)."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS student_result_tokens ("
+        "token_hash TEXT PRIMARY KEY, "
+        "submission_id TEXT NOT NULL, "
+        "tenant_id TEXT NOT NULL, "
+        "student_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "question_id TEXT NOT NULL, "
+        "issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "expires_at TIMESTAMPTZ NOT NULL, "
+        "revoked_at TIMESTAMPTZ, "
+        "used_count INTEGER NOT NULL DEFAULT 0, "
+        "last_used_at TIMESTAMPTZ)"
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_srt_submission ON student_result_tokens(submission_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_srt_expires ON student_result_tokens(expires_at)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_srt_tenant_student ON student_result_tokens(tenant_id, student_id)")
+
+
+def _migration_14_pg(cur) -> None:
+    """Task 11: per-exam daily token usage table."""
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS exam_token_usage ("
+        "tenant_id TEXT NOT NULL, "
+        "exam_id TEXT NOT NULL, "
+        "day TEXT NOT NULL, "
+        "tokens_used INTEGER NOT NULL DEFAULT 0, "
+        "last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
+        "PRIMARY KEY (tenant_id, exam_id, day))"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -265,6 +299,8 @@ PG_MIGRATIONS = (
     (10, _migration_10_pg),
     (11, _migration_11_pg),
     (12, _migration_12_pg),
+    (13, _migration_13_pg),
+    (14, _migration_14_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -1718,6 +1754,148 @@ class PgStore:
             cur.execute("SELECT COUNT(*) FROM dead_letter_submissions")
             row = cur.fetchone()
         return int(row[0]) if row else 0
+
+    # --------------------------------------- Task 11: result links ----
+    def save_student_result_token(self, *, token_hash: str, submission_id: str, tenant_id: str,
+                                  student_id: str, exam_id: str, question_id: str,
+                                  issued_at: str, expires_at: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO student_result_tokens "
+                "(token_hash, submission_id, tenant_id, student_id, exam_id, question_id, issued_at, expires_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (token_hash, submission_id, tenant_id, student_id, exam_id, question_id, issued_at, expires_at),
+            )
+        self.conn.commit()
+
+    def get_student_result_token(self, token_hash: str) -> dict | None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT token_hash, submission_id, tenant_id, student_id, exam_id, question_id, "
+                "issued_at, expires_at, revoked_at, used_count, last_used_at "
+                "FROM student_result_tokens WHERE token_hash = %s",
+                (token_hash,),
+            )
+            r = cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "token_hash": r[0],
+            "submission_id": r[1],
+            "tenant_id": r[2],
+            "student_id": r[3],
+            "exam_id": r[4],
+            "question_id": r[5],
+            "issued_at": r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6]),
+            "expires_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+            "revoked_at": r[8].isoformat() if hasattr(r[8], "isoformat") else (str(r[8]) if r[8] is not None else None),
+            "used_count": int(r[9]),
+            "last_used_at": r[10].isoformat() if hasattr(r[10], "isoformat") else (str(r[10]) if r[10] is not None else None),
+        }
+
+    def increment_student_result_token_usage(self, token_hash: str, now_iso: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE student_result_tokens SET used_count = used_count + 1, last_used_at = %s "
+                "WHERE token_hash = %s",
+                (now_iso, token_hash),
+            )
+        self.conn.commit()
+
+    def revoke_student_result_token(self, token_hash: str, now_iso: str) -> bool:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE student_result_tokens SET revoked_at = %s "
+                "WHERE token_hash = %s AND revoked_at IS NULL",
+                (now_iso, token_hash),
+            )
+            n = cur.rowcount
+        self.conn.commit()
+        return n > 0
+
+    def list_student_result_tokens(self, tenant_id: str | None = None,
+                                   submission_id: str | None = None,
+                                   limit: int = 100) -> list[dict]:
+        sql = (
+            "SELECT token_hash, submission_id, tenant_id, student_id, exam_id, question_id, "
+            "issued_at, expires_at, revoked_at, used_count, last_used_at "
+            "FROM student_result_tokens WHERE TRUE"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant_id)
+        if submission_id is not None:
+            sql += " AND submission_id = %s"
+            params.append(submission_id)
+        sql += " ORDER BY issued_at DESC LIMIT %s"
+        params.append(int(limit))
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [
+            {
+                "token_hash": r[0],
+                "submission_id": r[1],
+                "tenant_id": r[2],
+                "student_id": r[3],
+                "exam_id": r[4],
+                "question_id": r[5],
+                "issued_at": r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6]),
+                "expires_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+                "revoked_at": r[8].isoformat() if hasattr(r[8], "isoformat") else (str(r[8]) if r[8] is not None else None),
+                "used_count": int(r[9]),
+                "last_used_at": r[10].isoformat() if hasattr(r[10], "isoformat") else (str(r[10]) if r[10] is not None else None),
+            }
+            for r in rows
+        ]
+
+    def cleanup_expired_student_result_tokens(self, now_iso: str) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute("DELETE FROM student_result_tokens WHERE expires_at <= %s", (now_iso,))
+            n = cur.rowcount
+        self.conn.commit()
+        return int(n)
+
+    # --------------------------------------- Task 11: exam token usage ----
+    def get_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT tokens_used FROM exam_token_usage "
+                "WHERE tenant_id = %s AND exam_id = %s AND day = %s",
+                (tenant_id, exam_id, day),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+    def add_exam_token_usage(self, tenant_id: str, exam_id: str, day: str, tokens: int) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
+                "VALUES (%s, %s, %s, %s, NOW()) "
+                "ON CONFLICT (tenant_id, exam_id, day) DO UPDATE SET "
+                "tokens_used = exam_token_usage.tokens_used + EXCLUDED.tokens_used, "
+                "last_updated = NOW() "
+                "RETURNING tokens_used",
+                (tenant_id, exam_id, day, int(tokens)),
+            )
+            new_total = int(cur.fetchone()[0])
+        self.conn.commit()
+        return new_total
+
+    def get_exam_box_tokens_used_today(self, tenant_id: str, exam_id: str, today: str) -> int:
+        return self.get_exam_token_usage(tenant_id, exam_id, today)
+
+    def reset_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
+                "VALUES (%s, %s, %s, 0, NOW()) "
+                "ON CONFLICT (tenant_id, exam_id, day) DO UPDATE SET "
+                "tokens_used = 0, last_updated = NOW()",
+                (tenant_id, exam_id, day),
+            )
+        self.conn.commit()
 
 class PgCacheStore:
     """CacheStore backed by a psycopg 3 connection."""

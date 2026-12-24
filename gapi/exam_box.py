@@ -60,6 +60,7 @@ class ExamBoxConfig(BaseModel):
     unify_taa_marbuta_in_hash: bool = False
     cache_scope: CacheScope = "tenant_isolated"
     daily_token_budget: int = Field(default=0, ge=0)
+    # Snapshot field for admin display; real source of truth is exam_token_usage (Task 11).
     tokens_used_today: int = Field(default=0, ge=0)
     is_paused: bool = False
     injection_keywords: list[str] = Field(default_factory=list)
