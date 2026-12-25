@@ -50,7 +50,17 @@ Offline tests run against SQLite and in-memory stores. To run the Postgres tests
 
 ## Running the stack
 
-See [`deploy/README.md`](deploy/README.md) for the two-server systemd deployment, Postgres connection sizing, durable queue details, final deployment checklist, and end-to-end smoke test.
+- **Oracle Cloud / Docker Compose (recommended):** See [`deploy/ORACLE_CLOUD.md`](deploy/ORACLE_CLOUD.md), [`deploy/docker-compose.yml`](deploy/docker-compose.yml), and [`deploy/Caddyfile`](deploy/Caddyfile) (PostgreSQL 17, PgBouncer transaction pooling with `prepare_threshold=None`, multi-process Uvicorn workers via `GAPI_UVICORN_WORKERS`, and horizontal `--multi-worker` grading replicas).
+- **Two-server systemd deployment:** See [`deploy/README.md`](deploy/README.md) for systemd units, Postgres connection sizing, and smoke tests.
+- **Teacher site integration & demo app:** Hand [`TEACHER_SITE_INTEGRATION.md`](TEACHER_SITE_INTEGRATION.md) to any teacher's site engineering team, or run [`example_teacher_site/`](example_teacher_site/) locally.
+
+## Recent additions
+
+- **Providers:** Added `deepseek_direct` (`deepseek-flash`), `google_ai_studio`, and OpenRouter presets (`wafer`, `coreweave`, `relace`) with updated pricing in `gapi/pricing.py`.
+- **Per-exam model overrides & Shadow Compare:** `PUT /admin/exams/{tenant_id}/{exam_id}/model`, `POST/GET /admin/exams/{tenant_id}/{exam_id}/shadow-compare` (`gapi/shadow.py`) to compare candidate models on graded essays without overwriting student grades.
+- **Remote HTTP MCP (`POST /mcp`) & upgraded `gapi/mcp_server.py` (`v2.0.0`, 33 tools):** Connect Antigravity or Claude Code directly to your running server over HTTPS (`Authorization: Bearer <GAPI_ADMIN_TOKEN>`) or via local `stdio`.
+- **Tenant & webhook admin management:** `GET/POST /admin/tenants`, `PUT /admin/tenants/{tenant_id}/webhook`, `POST /admin/tenants/{tenant_id}/pause`, and `POST /admin/tenants/{tenant_id}/rotate-secret`.
+- **Scale & performance fixes:** Disabled `psycopg` prepared statements for PgBouncer transaction pooling (`prepare_threshold=None`), added migration 16 composite index `idx_submissions_tenant_student_q`, and replaced the N+1 exam results scan with a direct `JOIN` (`list_exam_grades`).
 
 ## Environment variables (quick reference)
 

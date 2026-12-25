@@ -26,7 +26,7 @@ from gapi.schema import Question, Submission
 pytestmark = pytest.mark.synthetic
 
 OPEN, CLOSE = "\u27e6", "\u27e7"
-TAG_RE = re.compile(r"Grade text strictly inside <(ans_[a-z0-9_]+)>")
+TAG_RE = re.compile(r"(?:Active tag:|Grade text strictly inside) <(ans_[a-z0-9_]+)>")
 LINE_RE = re.compile(r"^(\d+)\|<(ans_[a-z0-9_]+)>(.*)</\2>$")
 CAL_RE = re.compile(r"^<(ans_[a-z0-9_]+)>(.*)</\1> -> (-|R\d+(,R\d+)*)$")
 

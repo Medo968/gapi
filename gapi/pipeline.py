@@ -92,6 +92,7 @@ class Pipeline:
         exam_box: Any = None,
         config_source_map: dict[str, str] | None = None,
         usage_hook: Callable[[int], None] | None = None,
+        usage_detail_hook: Callable[[Any], None] | None = None,
         budget_check: Callable[[], bool] | None = None,
     ):
         if not model or not provider:
@@ -109,6 +110,7 @@ class Pipeline:
         self.exam_box = exam_box
         self.config_source_map = dict(config_source_map) if config_source_map else {}
         self._usage_hook = usage_hook
+        self._usage_detail_hook = usage_detail_hook
         self._budget_check = budget_check
         self._breaker_tripped = False
 
@@ -250,7 +252,9 @@ class Pipeline:
         tokens = getattr(usage, 'total_tokens', 0) or 0
         if self.budget is not None:
             self.budget.record(tokens)
-        if self._usage_hook is not None and tokens > 0:
+        if self._usage_detail_hook is not None and usage is not None:
+            self._usage_detail_hook(usage)
+        elif self._usage_hook is not None and tokens > 0:
             self._usage_hook(tokens)
 
     def _complete_only(self, payload: str) -> LLMReply:

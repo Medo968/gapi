@@ -93,6 +93,8 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
         import time as _time_mod
         clock = _time_mod.time
     _buckets = {}
+    from ..ratelimit import build_redis_client_from_env
+    _redis_rl = build_redis_client_from_env()
 
     if pause_file is not None:
         @app.middleware("http")
@@ -222,7 +224,11 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
                 )
             b = _buckets.get(tenant.tenant_id)
             if b is None or b.rate_per_s != tenant.rate_per_s or b.burst != burst:
-                b = TokenBucket(tenant.rate_per_s, burst, clock=clock)
+                if _redis_rl is not None:
+                    from ..ratelimit import RedisTokenBucket
+                    b = RedisTokenBucket(_redis_rl, tenant.tenant_id, tenant.rate_per_s, burst, clock=clock)
+                else:
+                    b = TokenBucket(tenant.rate_per_s, burst, clock=clock)
                 _buckets[tenant.tenant_id] = b
             wait = b.check(cost)
             if wait > 0:
@@ -435,6 +441,110 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
             raise HTTPException(status_code=400, detail=str(exc))
         return saved.model_dump(mode="json")
 
+    def _collect_exam_student_results(tenant_id: str, exam_id: str, only_student_id: str | None = None):
+        questions = store.list_questions(tenant_id=tenant_id, exam_id=exam_id) if hasattr(store, "list_questions") else []
+        exam_qids = {q.question_id for q in questions}
+        max_by_q = {
+            q.question_id: float(sum(item.points for item in q.items if getattr(item, "polarity", "add") == "add"))
+            for q in questions
+        }
+
+        students: dict[str, dict] = {}
+        rows: list[tuple[str, str, str, object]] = []
+        if exam_qids and hasattr(store, "list_exam_grades"):
+            rows = store.list_exam_grades(tenant_id, exam_qids, student_id=only_student_id)
+        elif exam_qids and only_student_id is not None and hasattr(store, "get_student_question_grades"):
+            rows = [
+                (ga, only_student_id, qid, g)
+                for ga, qid, g in store.get_student_question_grades(tenant_id, only_student_id, exam_qids)
+            ]
+        else:
+            # Fallback for minimal mock stores without JOIN helpers.
+            all_grades = []
+            after = None
+            while True:
+                page = store.grades_page(tenant_id, after=after, limit=1000)
+                if not page:
+                    break
+                all_grades.extend(page)
+                if len(page) < 1000:
+                    break
+                after = (page[-1][0], page[-1][1].submission_id)
+            for graded_at, g in all_grades:
+                full = store.get_submission_full(g.submission_id) if hasattr(store, "get_submission_full") else None
+                sub_qid = (full or {}).get("question_id")
+                sub_student = (full or {}).get("student_id")
+                if exam_qids and sub_qid not in exam_qids:
+                    continue
+                if not sub_student:
+                    continue
+                if only_student_id is not None and sub_student != only_student_id:
+                    continue
+                rows.append((graded_at, sub_student, sub_qid, g))
+
+        for graded_at, sub_student, sub_qid, g in rows:
+            entry = students.setdefault(sub_student, {
+                "student_id": sub_student,
+                "exam_id": exam_id,
+                "total_score": 0.0,
+                "max_score": 0.0,
+                "graded_count": 0,
+                "review_count": 0,
+                "answers": [],
+            })
+            out = g.model_dump(mode="json")
+            out["submission_id"] = split_namespaced(g.submission_id)[1]
+            out["question_id"] = sub_qid
+            out["graded_at"] = graded_at
+            entry["answers"].append(out)
+            entry["total_score"] += float(g.score)
+            entry["max_score"] += float(g.max_score if g.max_score > 0 else max_by_q.get(sub_qid, 0.0))
+            entry["graded_count"] += 1
+            if g.status == "review":
+                entry["review_count"] += 1
+
+        results = []
+        expected_q_count = len(exam_qids)
+        for st in students.values():
+            st["total_score"] = round(st["total_score"], 4)
+            st["max_score"] = round(st["max_score"], 4)
+            st["percent"] = round((st["total_score"] / st["max_score"]) * 100.0, 2) if st["max_score"] > 0 else 0.0
+            st["pending_count"] = max(0, expected_q_count - st["graded_count"]) if expected_q_count else 0
+            st["status"] = (
+                "complete" if expected_q_count and st["graded_count"] >= expected_q_count and st["review_count"] == 0
+                else ("review" if st["review_count"] > 0 else ("partial" if st["pending_count"] > 0 else "complete"))
+            )
+            st["answers"].sort(key=lambda a: (a.get("question_id") or "", a.get("submission_id") or ""))
+            results.append(st)
+        results.sort(key=lambda r: r["student_id"])
+        return results, expected_q_count
+
+    @app.get("/v1/exams/{exam_id}/results")
+    def get_exam_results_by_student(exam_id: str, tenant: Tenant = Depends(_current_tenant)):
+        """Return full graded exam results grouped student by student."""
+        students, expected_q_count = _collect_exam_student_results(tenant.tenant_id, exam_id)
+        return {
+            "exam_id": exam_id,
+            "tenant_id": tenant.tenant_id,
+            "question_count": expected_q_count,
+            "student_count": len(students),
+            "students": students,
+        }
+
+    @app.get("/v1/exams/{exam_id}/students/{student_id}/grades")
+    def get_student_exam_grades(exam_id: str, student_id: str, tenant: Tenant = Depends(_current_tenant)):
+        """Return all graded answers for one student across an entire exam."""
+        students, expected_q_count = _collect_exam_student_results(
+            tenant.tenant_id, exam_id, only_student_id=student_id
+        )
+        if not students:
+            raise HTTPException(status_code=404, detail="no graded submissions found for this student in this exam")
+        return {
+            "tenant_id": tenant.tenant_id,
+            "question_count": expected_q_count,
+            **students[0],
+        }
+
     @app.post("/v1/questions")
     def create_question(payload: dict, tenant: Tenant = Depends(_current_tenant)):
         from ..registration import register_question, RubricVersionRequired
@@ -480,6 +590,57 @@ def create_app(store: SubmissionStore, *, wal_root=None, api_token=None, metrics
 
     from .admin import create_admin_router
     app.include_router(create_admin_router(store, admin_token=admin_token))
+
+    # ---- Remote MCP endpoint (Streamable HTTP JSON-RPC 2.0) ----
+    # Lets Antigravity / Claude Code connect directly to the live server.
+    @app.post("/mcp", include_in_schema=False)
+    async def mcp_http_endpoint(request: Request):
+        if not admin_token:
+            raise HTTPException(status_code=503, detail="admin disabled")
+        provided = request.headers.get("x-admin-token") or ""
+        if not provided:
+            auth = request.headers.get("authorization") or ""
+            parts = auth.split(" ", 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                provided = parts[1].strip()
+        if not hmac.compare_digest(provided, admin_token):
+            raise HTTPException(status_code=401, detail="unauthorized")
+        try:
+            msg = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                status_code=400,
+            )
+
+        import httpx
+        from ..mcp_server import handle_rpc_async
+
+        async def _in_process_call(method: str, path: str, body: dict | None = None):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://gapisp.internal") as client:
+                resp = await client.request(
+                    method,
+                    path,
+                    json=body,
+                    headers={"X-Admin-Token": admin_token},
+                    timeout=60.0,
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code} on {method} {path}: {resp.text}")
+            return resp.json() if resp.content else {}
+
+        if isinstance(msg, list):
+            out = []
+            for item in msg:
+                res = await handle_rpc_async(item, api_call=_in_process_call)
+                if res is not None:
+                    out.append(res)
+            return JSONResponse(out)
+        res = await handle_rpc_async(msg, api_call=_in_process_call)
+        if res is None:
+            return PlainTextResponse("", status_code=202)
+        return JSONResponse(res)
 
     from .result_links import create_result_links_router
     app.include_router(create_result_links_router(

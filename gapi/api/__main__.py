@@ -54,11 +54,29 @@ def build_app(settings: Settings) -> FastAPI:
         auth_skew_s=settings.auth_skew_s,
         metrics_token=settings.metrics_token,
         pause_file=settings.pause_file,
+        admin_token=settings.admin_token,
+        result_link_secret=settings.result_link_secret,
     )
     app.state.store = store
     app.state.metrics = metrics
     app.state.settings = settings
     return app
+
+
+def create_app_from_env() -> FastAPI:
+    """Factory entry point for multi-worker uvicorn."""
+    settings = Settings.from_env()
+    return build_app(settings)
+
+
+def _uvicorn_workers_from_env(env=None) -> int:
+    import os
+    raw = (os.environ if env is None else env).get("GAPI_UVICORN_WORKERS", "1").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        return 1
+    return max(1, n)
 
 
 def main(argv=None, env=None) -> int:
@@ -67,6 +85,8 @@ def main(argv=None, env=None) -> int:
     )
     parser.add_argument("--log-level", default="INFO",
                         help="logging level name (default INFO)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="uvicorn worker processes (default: GAPI_UVICORN_WORKERS or 1)")
     args = parser.parse_args(argv)
 
     level = getattr(logging, args.log_level.upper(), logging.INFO)
@@ -77,6 +97,17 @@ def main(argv=None, env=None) -> int:
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+
+    workers = args.workers if args.workers is not None else _uvicorn_workers_from_env(env)
+    if workers > 1:
+        uvicorn.run(
+            "gapi.api.__main__:create_app_from_env",
+            host=settings.host,
+            port=settings.port,
+            workers=workers,
+            factory=True,
+        )
+        return 0
 
     app = build_app(settings)
     try:

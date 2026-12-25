@@ -21,17 +21,21 @@ from typing import Mapping
 
 from .llm import DEFAULT_PROVIDER_SLUG
 from .llm import (
+    DEFAULT_DEEPSEEK_MODEL,
+    DEFAULT_GOOGLE_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OPENROUTER_MODEL,
 )
 
-_PROVIDERS = ("mock", "ollama", "openrouter")
+_PROVIDERS = ("mock", "ollama", "openrouter", "google_ai_studio", "deepseek_direct")
 _PLACEHOLDER_PREFIX = "sk-or-..."
 
 _DEFAULT_MODEL_BY_PROVIDER = {
     "mock": "mock",
     "ollama": DEFAULT_OLLAMA_MODEL,
     "openrouter": DEFAULT_OPENROUTER_MODEL,
+    "google_ai_studio": DEFAULT_GOOGLE_MODEL,
+    "deepseek_direct": DEFAULT_DEEPSEEK_MODEL,
 }
 
 
@@ -80,6 +84,8 @@ class Settings:
     claim_ttl_s: int = 600
     worker_id: str | None = None
     result_link_secret: str | None = None
+    google_ai_studio_key: str | None = None
+    deepseek_api_key: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -282,6 +288,8 @@ class Settings:
             claim_ttl_s=claim_ttl_s,
             worker_id=worker_id,
             result_link_secret=result_link_secret,
+            google_ai_studio_key=(env.get("GOOGLE_AI_STUDIO_API_KEY") or env.get("GEMINI_API_KEY") or None),
+            deepseek_api_key=(env.get("DEEPSEEK_API_KEY") or None),
         )
 
 

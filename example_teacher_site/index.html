@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>منصة المعلم التجريبية — GAPISP Demo</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231d4ed8'/%3E%3Ctext x='16' y='22' font-size='18' text-anchor='middle' fill='white' font-family='sans-serif'%3EG%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #f6f7fb;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --ok: #15803d;
+      --ok-bg: #f0fdf4;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --err: #b91c1c;
+      --err-bg: #fef2f2;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 28px auto;
+      padding: 0 18px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      font-size: 22px;
+      margin: 0;
+    }
+    .sub {
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      direction: ltr;
+    }
+    .status-pill.on { color: var(--ok); background: var(--ok-bg); border-color: #bbf7d0; }
+    .status-pill.off { color: var(--warn); background: var(--warn-bg); border-color: #fde68a; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 640px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    input[type="text"], textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-size: 14px;
+      font-family: inherit;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    .q-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 12px;
+      background: #fafbff;
+    }
+    .q-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .q-meta {
+      font-size: 12px;
+      color: var(--muted);
+      direction: ltr;
+    }
+    .opts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .opt-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn.secondary {
+      background: #e2e8f0;
+      color: var(--text);
+    }
+    .banner {
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      margin-top: 12px;
+      display: none;
+    }
+    .banner.ok { display: block; background: var(--ok-bg); color: var(--ok); border: 1px solid #bbf7d0; }
+    .banner.err { display: block; background: var(--err-bg); color: var(--err); border: 1px solid #fecaca; }
+    .banner.warn { display: block; background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      vertical-align: top;
+    }
+    th { background: #f8fafc; color: var(--muted); font-weight: 600; }
+    .ltr { direction: ltr; text-align: left; }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-size: 12px;
+      direction: ltr;
+      text-align: left;
+      margin: 8px 0 0;
+    }
+    details {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    .hidden { display: none; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      direction: ltr;
+    }
+    .badge.pending { background: #fef3c7; color: #92400e; }
+    .badge.graded { background: #dcfce7; color: #166534; }
+    .badge.review { background: #fee2e2; color: #991b1b; }
+    .badge.unknown { background: #e2e8f0; color: #475569; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>منصة المعلم التجريبية (مثال جانبي)</h1>
+        <div class="sub">متصلة مباشرة بخادم GAPISP باستخدام توقيع HMAC-SHA256</div>
+      </div>
+      <div id="connPill" class="status-pill off">Loading...</div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tabStudent" onclick="switchTab('student')">اختبار الطالب</button>
+      <button class="tab-btn" id="tabTeacher" onclick="switchTab('teacher')">لوحة المعلم و الـ Webhooks</button>
+    </div>
+
+    <section id="viewStudent">
+      <div class="card">
+        <div class="grid-2">
+          <div>
+            <label for="studentId">رقم الطالب (Student ID)</label>
+            <input type="text" id="studentId" value="stu_1001" placeholder="مثال: stu_1001" />
+          </div>
+          <div>
+            <label for="studentName">اسم الطالب (اختياري)</label>
+            <input type="text" id="studentName" value="أحمد محمد" placeholder="اسم الطالب" />
+          </div>
+        </div>
+        <details>
+          <summary>إعدادات ربط معرّفات الأسئلة بـ GAPISP (اختياري)</summary>
+          <p style="margin:6px 0 8px;">إذا سجّلت امتحاناً في لوحة GAPISP بمعرّفات أسئلة مختلفة، غيّر الـ Question IDs هنا لتطابقها تماماً:</p>
+          <div id="qidOverrides" class="grid-2"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <div id="questionsBox"></div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:14px;">
+          <button class="btn" id="submitBtn" onclick="submitExam()">إرسال الإجابات للتصحيح</button>
+          <button class="btn secondary" id="pollNowBtn" onclick="pollResults()" disabled>تحديث النتيجة الآن</button>
+        </div>
+        <div id="submitBanner" class="banner"></div>
+      </div>
+
+      <div class="card hidden" id="resultsCard">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+          <h2 style="margin:0; font-size:17px;">نتيجة الطالب المباشرة</h2>
+          <span id="pollStatus" class="q-meta"></span>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>رقم التسليم</th>
+              <th>الحالة</th>
+              <th>الدرجة</th>
+              <th>التفاصيل / الملاحظة</th>
+            </tr>
+          </thead>
+          <tbody id="resultsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="viewTeacher" class="hidden">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <h2 style="margin:0; font-size:17px;">التسليمات المرسلة من هذا الموقع</h2>
+          <button class="btn secondary" onclick="refreshTeacher()">تحديث</button>
+        </div>
+        <div id="teacherSubs">لا توجد تسليمات بعد.</div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <h2 style="margin:0; font-size:17px;">الـ Webhooks المستلمة (<span class="ltr">/webhooks/gapi</span>)</h2>
+          <span class="q-meta">تحديث تلقائي كل 4 ثوانٍ</span>
+        </div>
+        <div id="webhooksList">لم تصل أي إشعارات Webhook بعد.</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let APP_CONFIG = { questions: [] };
+    let CURRENT_SUB_IDS = [];
+    let POLL_TIMER = null;
+    let TEACHER_TIMER = null;
+
+    function switchTab(tab) {
+      const isStudent = tab === "student";
+      document.getElementById("tabStudent").classList.toggle("active", isStudent);
+      document.getElementById("tabTeacher").classList.toggle("active", !isStudent);
+      document.getElementById("viewStudent").classList.toggle("hidden", !isStudent);
+      document.getElementById("viewTeacher").classList.toggle("hidden", isStudent);
+      if (!isStudent) {
+        refreshTeacher();
+        if (!TEACHER_TIMER) TEACHER_TIMER = setInterval(refreshTeacher, 4000);
+      } else if (TEACHER_TIMER) {
+        clearInterval(TEACHER_TIMER);
+        TEACHER_TIMER = null;
+      }
+    }
+
+    function showBanner(type, text) {
+      const el = document.getElementById("submitBanner");
+      el.className = "banner " + type;
+      el.textContent = text;
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      APP_CONFIG = await res.json();
+      const pill = document.getElementById("connPill");
+      if (APP_CONFIG.signing_enabled) {
+        pill.className = "status-pill on";
+        pill.textContent = `HMAC ON (${APP_CONFIG.key_id_preview}) -> ${APP_CONFIG.gapi_base_url}`;
+      } else {
+        pill.className = "status-pill off";
+        pill.textContent = `LEGACY (no key) -> ${APP_CONFIG.gapi_base_url}`;
+      }
+      renderQuestions();
+    }
+
+    function renderQuestions() {
+      const box = document.getElementById("questionsBox");
+      const overrides = document.getElementById("qidOverrides");
+      box.innerHTML = "";
+      overrides.innerHTML = "";
+
+      APP_CONFIG.questions.forEach((q, idx) => {
+        const ov = document.createElement("div");
+        ov.innerHTML = `<label>سؤال ${idx + 1} (${q.type})</label><input type="text" class="ltr" id="qid_ov_${idx}" value="${q.question_id}" />`;
+        overrides.appendChild(ov);
+
+        const card = document.createElement("div");
+        card.className = "q-card";
+        let inputHtml = "";
+        if (q.type === "mcq" || q.type === "bool") {
+          inputHtml = `<div class="opts">` + q.options.map((opt, oi) => `
+            <label class="opt-pill">
+              <input type="radio" name="ans_${idx}" value="${opt}" ${oi === 0 ? "checked" : ""} />
+              <span>${opt}</span>
+            </label>
+          `).join("") + `</div>`;
+        } else {
+          inputHtml = `<textarea id="ans_${idx}" placeholder="اكتب إجابتك هنا...">الطالبُ: فاعل مرفوع وعلامة رفعه الضمة الظاهرة لأنه مفرد.</textarea>`;
+        }
+        card.innerHTML = `
+          <div class="q-head">
+            <strong>س${idx + 1}: ${q.prompt}</strong>
+            <span class="q-meta">${q.points} pts · ${q.type}</span>
+          </div>
+          ${inputHtml}
+        `;
+        box.appendChild(card);
+      });
+    }
+
+    function collectAnswers() {
+      const out = [];
+      APP_CONFIG.questions.forEach((q, idx) => {
+        const qid = (document.getElementById(`qid_ov_${idx}`).value || q.question_id).trim();
+        let ans = "";
+        if (q.type === "mcq" || q.type === "bool") {
+          const checked = document.querySelector(`input[name="ans_${idx}"]:checked`);
+          ans = checked ? checked.value : "";
+        } else {
+          ans = (document.getElementById(`ans_${idx}`).value || "").trim();
+        }
+        if (ans) out.push({ question_id: qid, answer: ans });
+      });
+      return out;
+    }
+
+    async function submitExam() {
+      const student_id = document.getElementById("studentId").value.trim();
+      const student_name = document.getElementById("studentName").value.trim();
+      const answers = collectAnswers();
+      if (!student_id || answers.length === 0) {
+        showBanner("err", "الرجاء إدخال رقم الطالب والإجابة على سؤال واحد على الأقل.");
+        return;
+      }
+
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+      showBanner("warn", "جارٍ إرسال الإجابات وتوقيع الطلب...");
+
+      try {
+        const res = await fetch("/api/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ student_id, student_name, answers }),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          showBanner("err", `رفض الخادم الطلب (${data.gapi_status}): ${JSON.stringify(data.gapi_response)}`);
+          return;
+        }
+        const rej = (data.gapi_response && data.gapi_response.rejected) || [];
+        CURRENT_SUB_IDS = data.submission_ids || [];
+        document.getElementById("pollNowBtn").disabled = CURRENT_SUB_IDS.length === 0;
+        document.getElementById("resultsCard").classList.remove("hidden");
+
+        if (rej.length > 0) {
+          showBanner("warn", `تم الإرسال مع رفض بعض الأسئلة: ${JSON.stringify(rej)}`);
+        } else {
+          showBanner("ok", `تم قبول ${CURRENT_SUB_IDS.length} إجابة بنجاح (HTTP ${data.gapi_status}). جارٍ انتظار التصحيح...`);
+        }
+
+        await pollResults();
+        if (POLL_TIMER) clearInterval(POLL_TIMER);
+        POLL_TIMER = setInterval(pollResults, 3000);
+      } catch (err) {
+        showBanner("err", "خطأ في الاتصال بالخادم المحلي: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function pollResults() {
+      if (!CURRENT_SUB_IDS.length) return;
+      const statusEl = document.getElementById("pollStatus");
+      statusEl.textContent = "Polling...";
+      try {
+        const res = await fetch("/api/results", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ submission_ids: CURRENT_SUB_IDS }),
+        });
+        const wrap = await res.json();
+        if (!wrap.ok) {
+          statusEl.textContent = `HTTP ${wrap.gapi_status}`;
+          return;
+        }
+        const d = wrap.data || {};
+        const tbody = document.getElementById("resultsBody");
+        tbody.innerHTML = "";
+
+        (d.grades || []).forEach(g => {
+          const badgeCls = g.status === "review" ? "review" : "graded";
+          const note = g.feedback || g.reason || (g.needs_review ? "يحتاج مراجعة معلم" : "—");
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td class="ltr">${g.submission_id}</td>
+            <td><span class="badge ${badgeCls}">${g.status || "graded"}</span></td>
+            <td class="ltr"><strong>${g.score ?? "?"} / ${g.max_score ?? "?"}</strong></td>
+            <td>${note}</td>
+          `;
+          tbody.appendChild(tr);
+        });
+        (d.pending || []).forEach(id => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td class="ltr">${id}</td><td><span class="badge pending">pending</span></td><td>—</td><td>قيد التصحيح...</td>`;
+          tbody.appendChild(tr);
+        });
+        (d.unknown || []).forEach(id => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td class="ltr">${id}</td><td><span class="badge unknown">unknown</span></td><td>—</td><td>غير مسجّل (تحقق من الـ Question ID)</td>`;
+          tbody.appendChild(tr);
+        });
+
+        const doneCount = (d.grades || []).length;
+        statusEl.textContent = `${doneCount}/${CURRENT_SUB_IDS.length} graded`;
+        if (doneCount === CURRENT_SUB_IDS.length && POLL_TIMER) {
+          clearInterval(POLL_TIMER);
+          POLL_TIMER = null;
+        }
+      } catch (err) {
+        statusEl.textContent = "Error";
+      }
+    }
+
+    async function refreshTeacher() {
+      const [subsRes, whRes] = await Promise.all([fetch("/api/submissions"), fetch("/api/webhooks")]);
+      const subsData = await subsRes.json();
+      const whData = await whRes.json();
+
+      const subsEl = document.getElementById("teacherSubs");
+      const subs = subsData.submissions || [];
+      if (!subs.length) {
+        subsEl.textContent = "لا توجد تسليمات بعد.";
+      } else {
+        subsEl.innerHTML = `<table><thead><tr><th>الطالب</th><th>الحالة</th><th>عدد الأسئلة</th><th>التفاصيل</th></tr></thead><tbody>` +
+          subs.map(s => `
+            <tr>
+              <td>${s.student_name || s.student_id} <span class="q-meta">(${s.student_id})</span></td>
+              <td class="ltr">${s.gapi_status}</td>
+              <td>${(s.submission_ids || []).length}</td>
+              <td class="ltr">${JSON.stringify(s.gapi_response)}</td>
+            </tr>
+          `).join("") + `</tbody></table>`;
+      }
+
+      const whEl = document.getElementById("webhooksList");
+      const events = whData.events || [];
+      if (!events.length) {
+        whEl.textContent = "لم تصل أي إشعارات Webhook بعد.";
+      } else {
+        whEl.innerHTML = events.map(e => `
+          <div style="margin-bottom:10px;">
+            <div style="font-size:12px; color:var(--muted); direction:ltr;">
+              <strong>${e.event}</strong> · ${new Date(e.received_at * 1000).toLocaleTimeString()}
+            </div>
+            <pre>${JSON.stringify(e.payload, null, 2)}</pre>
+          </div>
+        `).join("");
+      }
+    }
+
+    loadConfig();
+  </script>
+</body>
+</html>

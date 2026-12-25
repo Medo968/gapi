@@ -656,18 +656,200 @@ class UsageRecorder:
         self.cached_tokens += reply.usage.cached_prompt_tokens
         return reply
 
+DEFAULT_GOOGLE_AI_STUDIO_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_GOOGLE_MODEL = "gemma-4-26b-a4b-it"
+
+
+class GoogleAIStudioClient(OpenRouterClient):
+    """Google AI Studio (Gemini / Gemma) via its OpenAI-compatible endpoint.
+
+    Uses ``https://generativelanguage.googleapis.com/v1beta/openai/chat/completions``
+    with a Bearer API key (``GOOGLE_AI_STUDIO_API_KEY`` or ``GEMINI_API_KEY``).
+    Omits OpenRouter-only keys (``provider``, ``reasoning``) from the request body.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GOOGLE_MODEL,
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        url: str = DEFAULT_GOOGLE_AI_STUDIO_URL,
+        timeout: float = 60.0,
+        max_retries: int = 4,
+        backoff_base: float = 1.0,
+        backoff_cap: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        gate=None,
+        disable_thinking: bool = True,
+    ):
+        if not api_key:
+            raise ValueError("a Google AI Studio api key is required")
+        super().__init__(
+            api_key=api_key,
+            model=model or DEFAULT_GOOGLE_MODEL,
+            provider_only=None,
+            allow_fallbacks=False,
+            data_collection="deny",
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning=None,
+            url=url,
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            backoff_cap=backoff_cap,
+            transport=transport,
+            sleep=sleep,
+            gate=gate,
+        )
+        self._body_fixed = {
+            "model": self.model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if disable_thinking:
+            self._body_fixed["reasoning_effort"] = "none"
+
+    def _payload(self, prompt: str) -> dict:
+        return {
+            **self._body_fixed,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+
+    def _reply(self, data: Mapping) -> LLMReply:
+        reply = super()._reply(data)
+        text, extracted = strip_thought_tags(reply.text)
+        thinking = reply.thinking
+        if extracted:
+            thinking = f"{thinking}\n{extracted}".strip() if thinking else extracted
+        return LLMReply(
+            text=text,
+            model=reply.model,
+            provider="google_ai_studio",
+            usage=reply.usage,
+            thinking=thinking,
+            truncated=reply.truncated,
+        )
+
+
+_THOUGHT_TAG_RE = re.compile(r"<thought>(.*?)</thought>", re.IGNORECASE | re.DOTALL)
+
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
+
+
+class DeepSeekDirectClient(OpenRouterClient):
+    """Direct DeepSeek API client (OpenAI-compatible endpoint at api.deepseek.com).
+
+    Supports up to 2,500 concurrent requests with off-peak 50% discount and
+    automatic prefix caching ($0.003/M cache hit on deepseek-flash).
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = DEFAULT_DEEPSEEK_MODEL,
+        url: str = DEFAULT_DEEPSEEK_URL,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        timeout: float = 120.0,
+        max_retries: int = 4,
+        backoff_base: float = 1.0,
+        backoff_cap: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        gate=None,
+        disable_thinking: bool = True,
+    ):
+        super().__init__(
+            api_key=api_key,
+            model=model or DEFAULT_DEEPSEEK_MODEL,
+            provider_only=None,
+            allow_fallbacks=False,
+            data_collection="deny",
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning=None,
+            url=url,
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            backoff_cap=backoff_cap,
+            transport=transport,
+            sleep=sleep,
+            gate=gate,
+        )
+        self._body_fixed = {
+            "model": self.model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if disable_thinking:
+            self._body_fixed["thinking"] = {"type": "disabled"}
+
+    def _payload(self, prompt: str) -> dict:
+        return {
+            **self._body_fixed,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+
+    def _reply(self, data: Mapping) -> LLMReply:
+        reply = super()._reply(data)
+        text, extracted = strip_thought_tags(reply.text)
+        thinking = reply.thinking
+        if extracted:
+            thinking = f"{thinking}\n{extracted}".strip() if thinking else extracted
+        return LLMReply(
+            text=text,
+            model=reply.model,
+            provider="deepseek_direct",
+            usage=reply.usage,
+            thinking=thinking,
+            truncated=reply.truncated,
+        )
+
+
+def strip_thought_tags(text: str) -> tuple[str, str]:
+    """Strip inline <thought>...</thought> blocks (e.g. Gemma 4) from text.
+
+    Returns ``(clean_text, extracted_thoughts)``.
+    """
+    if not text or "<thought>" not in text.lower():
+        return text, ""
+    thoughts = [m.strip() for m in _THOUGHT_TAG_RE.findall(text) if m.strip()]
+    cleaned = _THOUGHT_TAG_RE.sub("", text).strip()
+    return cleaned, "\n\n".join(thoughts)
+
+
 # ----------------------------------------------------- provider registry (T7) --
 def build_client(settings, *, provider=None, model=None, gate=None):
-    """Task 7 provider registry. mock/ollama/openrouter are special; any other
-    non-empty slug is an OpenRouter pin (provider_only=(slug,)). Never raises
-    for an unknown slug. Explicit 'openrouter' is pin-less; when the slug comes
-    from settings it pins settings.provider_only."""
+    """Task 7 provider registry. mock/ollama/google_ai_studio/deepseek_direct/openrouter
+    are special; any other non-empty slug is an OpenRouter pin
+    (provider_only=(slug,)). Never raises for an unknown slug."""
     slug = provider if provider is not None else settings.provider
     chosen_model = model if model is not None else settings.model
     if slug == "mock":
         return MockClient(mode=settings.mock_mode)
     if slug == "ollama":
         return OllamaClient(model=chosen_model, base_url=settings.ollama_url)
+    if slug in ("google_ai_studio", "google", "gemini"):
+        key = getattr(settings, "google_ai_studio_key", None) or ""
+        return GoogleAIStudioClient(
+            api_key=key,
+            model=chosen_model or DEFAULT_GOOGLE_MODEL,
+            gate=gate,
+        )
+    if slug in ("deepseek_direct", "deepseek"):
+        key = getattr(settings, "deepseek_api_key", None) or ""
+        return DeepSeekDirectClient(
+            api_key=key,
+            model=chosen_model or DEFAULT_DEEPSEEK_MODEL,
+            gate=gate,
+        )
     if slug == "openrouter":
         pin = None if provider is not None else (settings.provider_only,)
         return OpenRouterClient(api_key=settings.openrouter_key, model=chosen_model,

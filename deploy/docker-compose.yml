@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-gapisp}
+      POSTGRES_USER: ${POSTGRES_USER:-gapisp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=4GB
+      - -c
+      - effective_cache_size=12GB
+      - -c
+      - wal_buffers=64MB
+      - -c
+      - checkpoint_completion_target=0.9
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gapisp} -d ${POSTGRES_DB:-gapisp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pgbouncer:
+    image: edoburu/pgbouncer:1.23.1-p1
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_USER: ${POSTGRES_USER:-gapisp}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-gapisp}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "2000"
+      DEFAULT_POOL_SIZE: "50"
+      RESERVE_POOL_SIZE: "10"
+      AUTH_TYPE: scram-sha-256
+    ports:
+      - "127.0.0.1:6432:5432"
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - pgbouncer
+    env_file:
+      - .env.docker
+    environment:
+      GAPI_STORE_PATH: postgresql://${POSTGRES_USER:-gapisp}:${POSTGRES_PASSWORD}@pgbouncer:5432/${POSTGRES_DB:-gapisp}
+      GAPI_HOST: "0.0.0.0"
+      GAPI_PORT: "8000"
+      GAPI_UVICORN_WORKERS: "${GAPI_UVICORN_WORKERS:-2}"
+    ports:
+      - "8000:8000"
+    command: ["python", "-m", "gapi.api", "--log-level", "INFO"]
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - pgbouncer
+    env_file:
+      - .env.docker
+    environment:
+      GAPI_STORE_PATH: postgresql://${POSTGRES_USER:-gapisp}:${POSTGRES_PASSWORD}@pgbouncer:5432/${POSTGRES_DB:-gapisp}
+      GAPI_MULTI_WORKER: "1"
+      GAPI_BATCH_SIZE: "${GAPI_BATCH_SIZE:-50}"
+      GAPI_LLM_CONCURRENCY: "${GAPI_LLM_CONCURRENCY:-16}"
+      GAPI_LLM_MAX_RPS: "${GAPI_LLM_MAX_RPS:-0}"
+      GAPI_LLM_MAX_TPM: "${GAPI_LLM_MAX_TPM:-0}"
+    command: ["python", "-m", "gapi.worker", "--questions-from-store", "--multi-worker"]
+    deploy:
+      replicas: 2
+
+  webhooks:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - pgbouncer
+    env_file:
+      - .env.docker
+    environment:
+      GAPI_STORE_PATH: postgresql://${POSTGRES_USER:-gapisp}:${POSTGRES_PASSWORD}@pgbouncer:5432/${POSTGRES_DB:-gapisp}
+    command: ["python", "-m", "gapi.webhooks"]
+
+volumes:
+  pgdata:

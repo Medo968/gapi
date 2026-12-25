@@ -1,0 +1,1585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GAPISP Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23D97757'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Georgia,serif' font-size='18' font-weight='700' fill='%23FFFFFF'%3EG%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      /* Claude-inspired warm editorial palette */
+      --bg: #FAF9F5;
+      --bg-subtle: #F3F1EA;
+      --card: #FFFFFF;
+      --card2: #FAF8F3;
+      --border: #E5E2D9;
+      --border-strong: #D4CFC2;
+      --text: #141413;
+      --muted: #6B6860;
+      --accent: #D97757;
+      --accent-hover: #C66343;
+      --accent-soft: #F9EAE4;
+      --cache: #4D7C5F;
+      --cache-soft: #E9F2EC;
+      --input: #4A6B8A;
+      --output: #C88A2E;
+      --reason: #7B6396;
+      --danger: #B9382C;
+      --danger-soft: #FCECE9;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 28px 20px 48px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 1220px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 16px; margin-bottom: 24px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border);
+    }
+    h1 {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.65rem; font-weight: 600; letter-spacing: -0.015em;
+    }
+    h2 {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.1rem; font-weight: 600; margin-bottom: 12px; color: var(--text);
+    }
+    h3 { font-size: 0.9rem; font-weight: 600; margin-bottom: 8px; color: var(--text); }
+    .subtitle { font-size: 0.85rem; color: var(--muted); }
+    .auth-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 11px;
+      font-size: 0.88rem;
+      font-family: inherit;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    textarea { width: 100%; resize: vertical; background: #FFFFFF; line-height: 1.55; }
+    button {
+      background: var(--accent);
+      color: #FFFFFF;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 15px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: var(--bg-subtle); color: var(--text);
+      border: 1px solid var(--border-strong);
+    }
+    button.secondary:hover { background: #EAE6DC; }
+    button.danger { background: var(--danger); color: #FFFFFF; }
+    button.danger:hover { opacity: 0.9; }
+    button.success { background: var(--cache); color: #FFFFFF; }
+    button.success:hover { opacity: 0.92; }
+    button.small { padding: 4px 10px; font-size: 0.78rem; border-radius: 6px; }
+    button.type-btn {
+      flex: 1; padding: 11px; font-size: 0.9rem;
+      background: var(--bg); color: var(--text);
+      border: 1px solid var(--border-strong);
+    }
+    button.type-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+    .grid { display: grid; gap: 16px; margin-bottom: 20px; }
+    .grid-2 { grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+    .grid-5 { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 1px 2px rgba(20, 20, 19, 0.03);
+    }
+    .section-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .section-head h2 { margin-bottom: 0; }
+    .kpi-label {
+      font-size: 0.72rem; text-transform: uppercase;
+      letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
+    }
+    .kpi-value {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.65rem; font-weight: 600; margin-top: 4px; color: var(--text);
+    }
+    .kpi-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 150px; }
+    .field label { font-size: 0.78rem; color: var(--muted); font-weight: 500; }
+    .divider { height: 1px; background: var(--border); margin: 14px 0; }
+    .status { font-size: 0.84rem; margin-top: 8px; min-height: 18px; }
+    .status.ok { color: var(--cache); }
+    .status.err { color: var(--danger); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--bg-subtle); min-width: 100px; }
+    .seg-cache { background: var(--cache); } .seg-input { background: var(--input); }
+    .seg-output { background: var(--output); } .seg-reason { background: var(--reason); }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.78rem; color: var(--muted); margin-bottom: 10px; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 0.72rem; font-weight: 600; background: var(--bg-subtle); color: var(--text);
+    }
+    .badge.override { background: var(--accent-soft); color: #A64E31; }
+    .badge.paused { background: var(--danger-soft); color: var(--danger); }
+    .badge.ok { background: var(--cache-soft); color: var(--cache); }
+    .badge.role { background: var(--accent-soft); color: #A64E31; vertical-align: middle; margin-left: 6px; font-family: -apple-system, sans-serif; }
+    .muted { color: var(--muted); }
+    .hidden { display: none !important; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(20, 20, 19, 0.45);
+      display: none; align-items: flex-start; justify-content: center;
+      padding: 28px 16px; overflow-y: auto; z-index: 50;
+      backdrop-filter: blur(2px);
+    }
+    .modal {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 24px; width: 100%; max-width: 780px; margin: auto 0;
+      box-shadow: 0 20px 50px rgba(20, 20, 19, 0.16);
+    }
+    .modal.narrow { max-width: 440px; }
+    .q-card {
+      background: var(--card2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px; margin-top: 12px;
+    }
+    .opt-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+    .opt-row input[type="text"] { flex: 1; background: #FFFFFF; }
+    .actions { display: flex; gap: 6px; justify-content: flex-end; align-items: center; flex-wrap: wrap; }
+    .code-box {
+      background: #1F1E1C; border-radius: 8px;
+      padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem; color: #EAE6DC; overflow-x: auto; white-space: pre;
+    }
+    .token-banner {
+      background: var(--cache-soft); border: 1px solid var(--cache);
+      border-radius: 8px; padding: 10px 12px; margin-top: 10px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+      font-size: 0.84rem;
+    }
+    .hint-box {
+      background: var(--bg-subtle); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px; font-size: 0.8rem; color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>GAPISP Dashboard <span id="roleBadge" class="badge role hidden"></span></h1>
+      <div class="subtitle" id="headerSubtitle">Sign in with your Admin token or Teacher token</div>
+    </div>
+    <div class="auth-bar">
+      <select id="authMode">
+        <option value="admin">Admin Token</option>
+        <option value="teacher">Teacher Token</option>
+      </select>
+      <input type="password" id="authToken" placeholder="Enter token..." autocomplete="new-password" data-lpignore="true" />
+      <button id="connectBtn">Connect</button>
+      <button id="refreshBtn" class="secondary">Refresh</button>
+    </div>
+  </header>
+
+  <div id="globalError" class="status err" style="margin-bottom: 12px;"></div>
+
+  <!-- ADMIN-ONLY: AI Settings (Grading AI + Parser AI + API Key) & Controls -->
+  <div id="adminControls" class="hidden">
+    <div class="grid grid-2">
+      <section class="card">
+        <h2>AI Settings &amp; API Key</h2>
+        <h3>Grading AI</h3>
+        <div class="form-row">
+          <div class="field">
+            <label for="globalProvider">Provider</label>
+            <select id="globalProvider">
+              <option value="openrouter">OpenRouter (auto-route)</option>
+              <option value="wafer">OpenRouter → Wafer pin</option>
+              <option value="coreweave">OpenRouter → CoreWeave pin</option>
+              <option value="relace">OpenRouter → Relace pin</option>
+              <option value="together">OpenRouter → Together pin</option>
+              <option value="fireworks">OpenRouter → Fireworks pin</option>
+              <option value="deepinfra">OpenRouter → DeepInfra pin</option>
+              <option value="deepseek_direct">DeepSeek Direct (api.deepseek.com)</option>
+              <option value="google_ai_studio">Google AI Studio (Gemini / Gemma / TTS / STT)</option>
+              <option value="ollama">Ollama (local)</option>
+              <option value="mock">Mock (offline)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="customProvider">Or custom slug</label>
+            <input id="customProvider" type="text" placeholder="e.g. novita" />
+          </div>
+          <div class="field" style="flex: 1.4;">
+            <label for="globalModel">Model</label>
+            <input id="globalModel" type="text" list="modelPresets" placeholder="deepseek/deepseek-v4.1-flash-1214" />
+            <datalist id="modelPresets"></datalist>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+        <h3>Rubric Parser AI</h3>
+        <div class="form-row">
+          <div class="field">
+            <label for="parserProvider">Parser Provider</label>
+            <select id="parserProvider">
+              <option value="openrouter">OpenRouter (auto-route)</option>
+              <option value="wafer">OpenRouter → Wafer pin</option>
+              <option value="coreweave">OpenRouter → CoreWeave pin</option>
+              <option value="relace">OpenRouter → Relace pin</option>
+              <option value="together">OpenRouter → Together pin</option>
+              <option value="fireworks">OpenRouter → Fireworks pin</option>
+              <option value="deepinfra">OpenRouter → DeepInfra pin</option>
+              <option value="deepseek_direct">DeepSeek Direct (api.deepseek.com)</option>
+              <option value="google_ai_studio">Google AI Studio (Gemini / Gemma / TTS / STT)</option>
+              <option value="ollama">Ollama (local)</option>
+              <option value="mock">Mock (fallback regex)</option>
+            </select>
+          </div>
+          <div class="field" style="flex: 1.6;">
+            <label for="parserModel">Parser Model</label>
+            <input id="parserModel" type="text" list="modelPresets" placeholder="e.g. gemma-4-26b-a4b-it" />
+          </div>
+        </div>
+
+        <div class="divider"></div>
+        <h3>API Keys</h3>
+        <div class="form-row">
+          <div class="field" style="flex: 2;">
+            <label for="apiKeyInput">OpenRouter API Key <span id="apiKeyStatus" class="muted"></span></label>
+            <input id="apiKeyInput" type="password" placeholder="sk-or-v1-... (leave blank to keep)" autocomplete="off" />
+          </div>
+          <button id="clearApiKeyBtn" class="secondary small" type="button">Clear</button>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="field" style="flex: 2;">
+            <label for="deepseekApiKeyInput">DeepSeek Direct API Key <span id="deepseekApiKeyStatus" class="muted"></span></label>
+            <input id="deepseekApiKeyInput" type="password" placeholder="sk-... (leave blank to keep)" autocomplete="off" />
+          </div>
+          <button id="clearDeepseekApiKeyBtn" class="secondary small" type="button">Clear</button>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="field" style="flex: 2;">
+            <label for="googleApiKeyInput">Google AI Studio API Key <span id="googleApiKeyStatus" class="muted"></span></label>
+            <input id="googleApiKeyInput" type="password" placeholder="AIza... (leave blank to keep)" autocomplete="off" />
+          </div>
+          <button id="clearGoogleApiKeyBtn" class="secondary small" type="button">Clear</button>
+          <button id="saveLlmBtn" type="button">Save Settings</button>
+        </div>
+        <div id="llmStatus" class="status"></div>
+      </section>
+
+      <section class="card" style="display:flex; flex-direction:column; justify-content:space-between;">
+        <div>
+          <h2>System Controls &amp; Queue</h2>
+          <div class="form-row" style="justify-content: space-between; align-items: center;">
+            <div>
+              <div class="kpi-label">Global Grading State</div>
+              <div style="margin-top: 6px;" id="pauseStateBadge"><span class="badge">Not connected</span></div>
+            </div>
+            <button id="togglePauseBtn" class="secondary">Toggle Pause</button>
+          </div>
+          <div class="grid grid-5" style="margin-top: 22px; margin-bottom: 0;">
+            <div><div class="kpi-label">Pending</div><div class="kpi-value" id="qPending">-</div></div>
+            <div><div class="kpi-label">Running</div><div class="kpi-value" id="qRunning">-</div></div>
+            <div><div class="kpi-label">Dead Letter</div><div class="kpi-value" id="qDead">-</div></div>
+          </div>
+        </div>
+        <div class="subtitle" style="margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border);">
+          Changing the Grading AI or Parser AI saves directly to <code>system_state</code> and takes effect without restarting.
+        </div>
+      </section>
+    </div>
+
+    <div class="grid grid-5">
+      <div class="card"><div class="kpi-label">Total Tokens</div><div class="kpi-value" id="totAll">0</div></div>
+      <div class="card"><div class="kpi-label">Fresh Input</div><div class="kpi-value" style="color: var(--input);" id="totFresh">0</div></div>
+      <div class="card"><div class="kpi-label">Cached Input</div><div class="kpi-value" style="color: var(--cache);" id="totCached">0</div></div>
+      <div class="card"><div class="kpi-label">Output</div><div class="kpi-value" style="color: var(--output);" id="totOutput">0</div></div>
+      <div class="card">
+        <div class="kpi-label">Cache Hit Rate</div>
+        <div class="kpi-value" style="color: var(--cache);" id="totHit">0%</div>
+        <div class="kpi-sub" id="totReason">Reasoning: 0</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BOTH ADMIN & TEACHER: Exams -->
+  <section id="examsSection" class="card hidden" style="margin-bottom: 20px;">
+    <div class="section-head">
+      <h2>Exams</h2>
+      <button id="openMakeExamBtn">+ Make Exam</button>
+    </div>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Exam (Tenant / ID)</th>
+            <th>Title</th>
+            <th>Teacher</th>
+            <th>Questions</th>
+            <th>Model</th>
+            <th class="num">Total Score</th>
+            <th>Created By</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="examDefsBody">
+          <tr><td colspan="8" class="muted">No exams yet. Click "+ Make Exam" to create one.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div id="examActionStatus" class="status" style="margin-top: 8px;"></div>
+    <div id="shadowPanel" class="hidden" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
+      <div class="section-head" style="margin-bottom: 8px;">
+        <h3 style="margin:0;">Shadow Compare (Dual-Grade Test): <span id="shadowTargetLabel"></span></h3>
+        <button id="closeShadowPanelBtn" class="small secondary" type="button">Close</button>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="shadowProvider">Test Provider</label>
+          <select id="shadowProvider">
+            <option value="openrouter">OpenRouter (auto-route)</option>
+            <option value="wafer">OpenRouter → Wafer pin</option>
+            <option value="coreweave">OpenRouter → CoreWeave pin</option>
+            <option value="relace">OpenRouter → Relace pin</option>
+            <option value="deepseek_direct">DeepSeek Direct (api.deepseek.com)</option>
+            <option value="google_ai_studio">Google AI Studio (Gemini / Gemma)</option>
+            <option value="mock">Mock (offline)</option>
+          </select>
+        </div>
+        <div class="field" style="flex: 1.4;">
+          <label for="shadowModel">Test Model</label>
+          <input id="shadowModel" type="text" list="modelPresets" placeholder="e.g. gemma-4-26b-a4b-it" />
+        </div>
+        <div class="field" style="max-width: 110px;">
+          <label for="shadowLimit">Limit / Q</label>
+          <input id="shadowLimit" type="number" min="1" max="1000" value="50" />
+        </div>
+        <button id="runShadowBtn" type="button">Run Test Grade</button>
+        <button id="loadShadowBtn" class="secondary" type="button">Load Last Report</button>
+      </div>
+      <div id="shadowStatus" class="status"></div>
+      <div id="shadowReportBox" style="margin-top: 10px;"></div>
+    </div>
+  </section>
+
+  <!-- ADMIN-ONLY: Teachers -->
+  <section id="teachersSection" class="card hidden" style="margin-bottom: 20px;">
+    <div class="section-head">
+      <h2>Teachers (Admin Only)</h2>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label for="newTeacherName">Teacher Name</label>
+        <input id="newTeacherName" type="text" placeholder="e.g. Dr. Ahmed" />
+      </div>
+      <div class="field">
+        <label for="newTeacherId">Teacher ID (optional)</label>
+        <input id="newTeacherId" type="text" placeholder="e.g. ahmed" />
+      </div>
+      <div class="field">
+        <label for="newTeacherTenant">Tenant ID (optional)</label>
+        <input id="newTeacherTenant" type="text" placeholder="defaults to teacher_id" />
+      </div>
+      <button id="addTeacherBtn">+ Add Teacher</button>
+    </div>
+    <div id="newTeacherTokenBanner" class="token-banner hidden">
+      <div>
+        <div><strong>Teacher Token (<code>X-Teacher-Token</code>):</strong> <code id="newTeacherTokenValue"></code></div>
+        <div id="newTenantCredsRow" class="hidden" style="margin-top:6px;"><strong>HMAC Tenant API Key:</strong> <code>key_id=</code><code id="newTenantKeyId"></code> &nbsp;|&nbsp; <code>secret=</code><code id="newTenantSecret"></code> (copy now — shown once)</div>
+      </div>
+      <button class="small secondary" id="copyTeacherTokenBtn">Copy</button>
+    </div>
+    <div id="teacherStatus" class="status"></div>
+    <div style="overflow-x: auto; margin-top: 8px;">
+      <table>
+        <thead>
+          <tr><th>Teacher ID</th><th>Name</th><th>Tenant</th><th>Created</th><th></th></tr>
+        </thead>
+        <tbody id="teachersTableBody">
+          <tr><td colspan="5" class="muted">No teachers yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ADMIN-ONLY: Token Stats -->
+  <section id="tokenStatsSection" class="card hidden" style="margin-bottom: 20px;">
+    <h2>Per-Exam Token Usage &amp; Provider Overrides</h2>
+    <div class="legend">
+      <span><span class="dot" style="background: var(--cache);"></span>Cached Input</span>
+      <span><span class="dot" style="background: var(--input);"></span>Fresh Input</span>
+      <span><span class="dot" style="background: var(--output);"></span>Output</span>
+      <span><span class="dot" style="background: var(--reason);"></span>Reasoning</span>
+    </div>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Exam (Tenant / ID)</th>
+            <th>Provider / Model</th>
+            <th>Mix</th>
+            <th class="num">Fresh In</th>
+            <th class="num">Cache In</th>
+            <th class="num">Output</th>
+            <th class="num">Reasoning</th>
+            <th class="num">Total</th>
+            <th class="num">Hit %</th>
+            <th class="num">Today / Budget</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="examTableBody">
+          <tr><td colspan="11" class="muted">No exams or token usage recorded yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ADMIN-ONLY: Provider Health & MCP -->
+  <div id="adminBottomSection" class="grid grid-2 hidden">
+    <section class="card">
+      <h2>Provider Health</h2>
+      <div style="overflow-x: auto;">
+        <table>
+          <thead>
+            <tr><th>Provider</th><th>Breaker</th><th class="num">Failures</th><th>Last Error</th></tr>
+          </thead>
+          <tbody id="providerHealthBody">
+            <tr><td colspan="4" class="muted">No provider health rows yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="tenantsSection">
+      <div class="section-head">
+        <div>
+          <h2>Tenants &amp; Webhooks</h2>
+          <div class="subtitle">Onboard teacher sites, manage HMAC keys, pause tenants, and set HTTPS webhook URLs.</div>
+        </div>
+        <button class="small secondary" id="refreshTenantsBtn">Refresh</button>
+      </div>
+      <div class="form-row" style="margin: 12px 0;">
+        <div class="field"><label>Tenant ID</label><input id="newTenantId" placeholder="e.g. mr-ahmed-site" /></div>
+        <div class="field"><label>Display Name</label><input id="newTenantName" placeholder="Mr. Ahmed Academy" /></div>
+        <div class="field"><label>Webhook URL (optional HTTPS)</label><input id="newTenantWebhook" placeholder="https://teacher-site.example/webhooks/gapi" /></div>
+        <div class="field" style="display:flex;align-items:flex-end;"><button id="createTenantBtn">Create Tenant</button></div>
+      </div>
+      <div id="tenantStatus" class="status"></div>
+      <div class="table-wrap" style="margin-top: 10px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Tenant</th>
+              <th>Key ID</th>
+              <th>Status</th>
+              <th>Webhook URL</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="tenantsTableBody">
+            <tr><td colspan="5" class="muted">No tenants loaded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="opsSection">
+      <div class="section-head">
+        <div>
+          <h2>Ops Inspector</h2>
+          <div class="subtitle">Dead-letter queue, admin audit log, and teacher overrides.</div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="small" id="opsTabDeadLetter">Dead-Letter</button>
+          <button class="small secondary" id="opsTabAudit">Audit Log</button>
+          <button class="small secondary" id="opsTabOverrides">Overrides</button>
+        </div>
+      </div>
+      <div id="opsStatus" class="status"></div>
+      <div class="table-wrap" style="margin-top: 10px;">
+        <div id="opsContent" class="muted">Select a tab to load operational records.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>MCP Control System (Remote Server + Local Stdio)</h2>
+      <div class="subtitle" style="margin-bottom: 8px;"><strong>Option 1 — Connect Antigravity / Claude Code directly to this server (recommended for Oracle Cloud):</strong></div>
+      <div class="code-box" style="margin-bottom: 10px;">claude mcp add --transport http gapisp https://YOUR_SERVER_DOMAIN/mcp --header "Authorization: Bearer YOUR_GAPI_ADMIN_TOKEN"</div>
+      <div class="subtitle" style="margin-bottom: 6px;">Or paste into Antigravity / Claude Code MCP JSON config:</div>
+      <div class="code-box" style="margin-bottom: 12px;">{
+  "mcpServers": {
+    "gapisp-remote": {
+      "url": "https://YOUR_SERVER_DOMAIN/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_GAPI_ADMIN_TOKEN"
+      }
+    }
+  }
+}</div>
+      <div class="subtitle" style="margin-bottom: 6px;"><strong>Option 2 — Local stdio (running on the same PC):</strong></div>
+      <div class="code-box">{
+  "mcpServers": {
+    "gapisp": {
+      "command": ".\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "gapi.mcp_server"],
+      "env": {
+        "GAPI_BASE_URL": "http://127.0.0.1:8000",
+        "GAPI_ADMIN_TOKEN": "YOUR_GAPI_ADMIN_TOKEN"
+      }
+    }
+  }
+}</div>
+    </section>
+  </div>
+</div>
+
+<!-- MAKE EXAM MODAL (Teacher = single big box only; Admin = Plan A + Plan B manual builder) -->
+<div class="modal-backdrop" id="makeExamModal">
+  <div class="modal">
+    <div class="section-head">
+      <h2 id="makeExamModalTitle">Make Exam</h2>
+      <button class="small secondary" id="closeMakeExamBtn">Close</button>
+    </div>
+
+    <div class="form-row" style="margin-bottom: 14px;">
+      <div class="field">
+        <label for="exId">Exam ID</label>
+        <input id="exId" type="text" placeholder="e.g. EX-MIDTERM-1" />
+      </div>
+      <div class="field" style="flex: 1.6;">
+        <label for="exTitle">Exam Title</label>
+        <input id="exTitle" type="text" placeholder="e.g. Physics Midterm" />
+      </div>
+      <div class="field hidden" id="exTeacherField">
+        <label for="exTeacher">Assign to Teacher</label>
+        <select id="exTeacher"></select>
+      </div>
+    </div>
+
+    <!-- Single big box (used by Teachers directly, and by Admin as Plan A) -->
+    <div class="q-card" style="margin-top: 0; margin-bottom: 14px;">
+      <h3 id="parserBoxTitle">Write or Paste Your Exam</h3>
+      <textarea id="rubricRawText" rows="9" placeholder="Write each question with choices under it, or an essay title with rubrics & scores:
+
+Q1: What is F = ma?
+A) Newton's 1st law
+B) Newton's 2nd law
+Correct: B
+
+Q2: Explain photosynthesis ?
+if answer includes sunlight : 1
+// chlorophyll : 0.5
+// glucose : 1"></textarea>
+      <div class="hint-box">Tip for essay rubrics:
+Question title ?
+if answer includes A : 1
+// B : 0.5</div>
+      <div class="form-row" style="margin-top: 10px; justify-content: space-between; align-items: center;">
+        <span id="parseStatus" class="subtitle"></span>
+        <button id="parseRubricBtn" class="secondary">Parse with AI</button>
+      </div>
+    </div>
+
+    <!-- ADMIN-ONLY: Plan B Manual 3-Button Builder -->
+    <div id="adminManualBuilder" class="hidden">
+      <h3>Plan B — Add Question Manually (Admin Only)</h3>
+      <div style="display: flex; gap: 10px; margin-bottom: 10px;">
+        <button type="button" class="type-btn" id="addMcqBtn">MCQ</button>
+        <button type="button" class="type-btn" id="addBoolBtn">Bool (True / False)</button>
+        <button type="button" class="type-btn" id="addEssayBtn">Essay (Bool Rubrics)</button>
+      </div>
+      <div id="questionsList"></div>
+    </div>
+
+    <!-- TEACHER-ONLY: compact preview of parsed questions -->
+    <div id="teacherParsedPreview" class="hidden"></div>
+
+    <div id="makeExamStatus" class="status" style="margin-top: 12px;"></div>
+    <div class="actions" style="margin-top: 14px;">
+      <button class="secondary" id="cancelMakeExamBtn">Cancel</button>
+      <button class="success" id="saveExamBtn">Save Exam</button>
+    </div>
+  </div>
+</div>
+
+<!-- ADMIN-ONLY: Exam Box Provider/Budget Override Modal -->
+<div class="modal-backdrop" id="examModal">
+  <div class="modal narrow">
+    <h2 id="modalTitle">Edit Exam Provider &amp; Model</h2>
+    <div class="field" style="margin-bottom: 10px;">
+      <label for="modalProvider">Provider</label>
+      <input id="modalProvider" type="text" placeholder="openrouter, together, ollama, mock" />
+    </div>
+    <div class="field" style="margin-bottom: 10px;">
+      <label for="modalModel">Model</label>
+      <input id="modalModel" type="text" list="modelPresets" placeholder="deepseek/deepseek-v4.1-flash-1214" />
+    </div>
+    <div class="field" style="margin-bottom: 14px;">
+      <label for="modalBudget">Daily Token Budget (0 = unlimited)</label>
+      <input id="modalBudget" type="number" min="0" />
+    </div>
+    <div id="modalStatus" class="status" style="margin-bottom: 10px;"></div>
+    <div class="actions">
+      <button class="secondary" id="modalCancel">Cancel</button>
+      <button id="modalSave">Save Override</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const TOKEN_KEY = "gapi_dash_token";
+  const MODE_KEY = "gapi_dash_mode";
+  let currentPrincipal = null;
+  let globalPaused = false;
+  let editingExam = null;
+  let draftQuestions = [];
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => Number(n || 0).toLocaleString();
+  const pct = (r) => `${((Number(r) || 0) * 100).toFixed(1)}%`;
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+
+  $("authToken").value = sessionStorage.getItem(TOKEN_KEY) || "";
+  $("authMode").value = sessionStorage.getItem(MODE_KEY) || "admin";
+
+  async function api(path, opts = {}) {
+    const token = $("authToken").value.trim();
+    const mode = $("authMode").value;
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    if (mode === "teacher") headers["X-Teacher-Token"] = token;
+    else headers["X-Admin-Token"] = token;
+    const res = await fetch(path, { ...opts, headers });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = await res.json();
+        if (body.detail) msg = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      } catch {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  function renderMixBar(e) {
+    const total = (e.cached_prompt_tokens || 0) + (e.fresh_input_tokens || 0) + (e.completion_tokens || 0) + (e.reasoning_tokens || 0);
+    if (!total) return '<div class="bar"></div>';
+    const w = (v) => `${((v || 0) / total) * 100}%`;
+    return `<div class="bar" title="Cache ${fmt(e.cached_prompt_tokens)} | Fresh ${fmt(e.fresh_input_tokens)} | Output ${fmt(e.completion_tokens)} | Reasoning ${fmt(e.reasoning_tokens)}">
+      <div class="seg-cache" style="width:${w(e.cached_prompt_tokens)}"></div>
+      <div class="seg-input" style="width:${w(e.fresh_input_tokens)}"></div>
+      <div class="seg-output" style="width:${w(e.completion_tokens)}"></div>
+      <div class="seg-reason" style="width:${w(e.reasoning_tokens)}"></div>
+    </div>`;
+  }
+
+  async function loadAll() {
+    const token = $("authToken").value.trim();
+    const mode = $("authMode").value;
+    if (!token) {
+      $("globalError").textContent = "Please enter your Admin or Teacher token.";
+      return;
+    }
+    sessionStorage.setItem(TOKEN_KEY, token);
+    sessionStorage.setItem(MODE_KEY, mode);
+    $("globalError").textContent = "";
+
+    try {
+      const me = await api("/admin/auth/me");
+      currentPrincipal = me;
+      const isAdmin = me.role === "admin";
+
+      $("roleBadge").classList.remove("hidden");
+      $("roleBadge").textContent = isAdmin ? "ADMIN" : `TEACHER: ${me.name}`;
+      $("headerSubtitle").textContent = isAdmin
+        ? "Manage your AI, Parser AI, API key, token stats, teachers, exams, and MCP"
+        : `Signed in as ${me.name} — paste your exam questions & rubrics to submit`;
+
+      $("examsSection").classList.remove("hidden");
+      ["adminControls", "teachersSection", "tokenStatsSection", "adminBottomSection"].forEach((id) => {
+        $(id).classList.toggle("hidden", !isAdmin);
+      });
+      $("exTeacherField").classList.toggle("hidden", !isAdmin);
+      $("adminManualBuilder").classList.toggle("hidden", !isAdmin);
+      $("teacherParsedPreview").classList.toggle("hidden", isAdmin);
+      $("parserBoxTitle").textContent = isAdmin
+        ? "Plan A — Paste Rubrics & Parse with AI"
+        : "Paste Your Exam (Choices or Essay Rubrics)";
+
+      const exRes = await api("/admin/exams");
+      renderExamDefs(exRes.exams || []);
+
+      if (!isAdmin) return;
+
+      loadTenants();
+      const [llm, stats, pause, qh, ph, tch] = await Promise.all([
+        api("/admin/llm-settings"),
+        api("/admin/token-stats"),
+        api("/admin/pause"),
+        api("/admin/queue/health"),
+        api("/admin/providers/health"),
+        api("/admin/teachers"),
+      ]);
+
+      renderTeachers(tch.teachers || []);
+
+      const presetIds = new Set((llm.preset_providers || []).map((p) => p.id));
+      if (presetIds.has(llm.provider)) {
+        $("globalProvider").value = llm.provider;
+        $("customProvider").value = "";
+      } else {
+        $("globalProvider").value = "openrouter";
+        $("customProvider").value = llm.provider;
+      }
+      $("globalModel").value = llm.model || "";
+      $("parserProvider").value = presetIds.has(llm.parser_provider) ? llm.parser_provider : "openrouter";
+      $("parserModel").value = llm.parser_model || "";
+      $("apiKeyStatus").textContent = llm.has_api_key ? `(saved: ${llm.api_key_masked})` : "(not set)";
+      $("apiKeyInput").value = "";
+      $("deepseekApiKeyStatus").textContent = llm.has_deepseek_api_key ? `(saved: ${llm.deepseek_api_key_masked})` : "(not set)";
+      $("deepseekApiKeyInput").value = "";
+      $("googleApiKeyStatus").textContent = llm.has_google_api_key ? `(saved: ${llm.google_api_key_masked})` : "(not set)";
+      $("googleApiKeyInput").value = "";
+      $("modelPresets").innerHTML = (llm.preset_models || []).map((m) => `<option value="${esc(m)}"></option>`).join("");
+
+      globalPaused = Boolean(pause.global);
+      $("pauseStateBadge").innerHTML = globalPaused
+        ? '<span class="badge paused">PAUSED</span>'
+        : '<span class="badge ok">ACTIVE</span>';
+      $("togglePauseBtn").textContent = globalPaused ? "Resume Grading" : "Pause Grading";
+      $("qPending").textContent = fmt(qh.pending ?? qh.counts?.pending ?? 0);
+      $("qRunning").textContent = fmt(qh.claimed ?? qh.in_flight ?? qh.counts?.running ?? 0);
+      $("qDead").textContent = fmt(qh.dead_letter ?? qh.dead_letter_count ?? 0);
+
+      const t = stats.totals || {};
+      $("totAll").textContent = fmt(t.tokens_used);
+      $("totFresh").textContent = fmt(t.fresh_input_tokens);
+      $("totCached").textContent = fmt(t.cached_prompt_tokens);
+      $("totOutput").textContent = fmt(t.completion_tokens);
+      $("totHit").textContent = pct(t.cache_hit_ratio);
+      $("totReason").textContent = `Reasoning: ${fmt(t.reasoning_tokens)}`;
+
+      const exams = stats.exams || [];
+      if (!exams.length) {
+        $("examTableBody").innerHTML = '<tr><td colspan="11" class="muted">No exams or token usage recorded yet.</td></tr>';
+      } else {
+        $("examTableBody").innerHTML = exams.map((e) => {
+          const budget = e.daily_token_budget > 0 ? `${fmt(e.used_today)} / ${fmt(e.daily_token_budget)}` : `${fmt(e.used_today)} / ∞`;
+          const badge = e.has_override ? '<span class="badge override">override</span>' : '<span class="badge">default</span>';
+          const pausedBadge = e.is_paused ? ' <span class="badge paused">paused</span>' : '';
+          return `<tr>
+            <td><strong>${esc(e.tenant_id)}</strong> / ${esc(e.exam_id)}${pausedBadge}</td>
+            <td><div>${esc(e.provider_primary)} ${badge}</div><div class="muted" style="font-size:0.78rem;">${esc(e.model_slug)}</div></td>
+            <td>${renderMixBar(e)}</td>
+            <td class="num">${fmt(e.fresh_input_tokens)}</td>
+            <td class="num" style="color:var(--cache);">${fmt(e.cached_prompt_tokens)}</td>
+            <td class="num" style="color:var(--output);">${fmt(e.completion_tokens)}</td>
+            <td class="num">${fmt(e.reasoning_tokens)}</td>
+            <td class="num"><strong>${fmt(e.tokens_used)}</strong></td>
+            <td class="num">${pct(e.cache_hit_ratio)}</td>
+            <td class="num">${budget}</td>
+            <td class="actions">
+              <button class="small secondary" data-edit='${esc(JSON.stringify({tenant_id: e.tenant_id, exam_id: e.exam_id, provider_primary: e.provider_primary, model_slug: e.model_slug, daily_token_budget: e.daily_token_budget}))}'>Edit</button>
+              <button class="small danger" data-reset='${esc(JSON.stringify({tenant_id: e.tenant_id, exam_id: e.exam_id}))}'>Reset</button>
+            </td>
+          </tr>`;
+        }).join("");
+        $("examTableBody").querySelectorAll("[data-edit]").forEach((btn) => btn.onclick = () => openOverrideModal(JSON.parse(btn.dataset.edit)));
+        $("examTableBody").querySelectorAll("[data-reset]").forEach((btn) => btn.onclick = () => resetExam(JSON.parse(btn.dataset.reset)));
+      }
+
+      const providers = ph.providers || [];
+      $("providerHealthBody").innerHTML = providers.length
+        ? providers.map((p) => `<tr>
+            <td><strong>${esc(p.provider)}</strong></td>
+            <td><span class="badge ${p.breaker_state === 'closed' ? 'ok' : 'paused'}">${esc(p.breaker_state)}</span></td>
+            <td class="num">${fmt(p.consecutive_failures)}</td>
+            <td class="muted">${esc(p.last_error_message || "-")}</td>
+          </tr>`).join("")
+        : '<tr><td colspan="4" class="muted">No provider health rows yet.</td></tr>';
+    } catch (err) {
+      if (String(err.message || "").toLowerCase().includes("unauthorized")) {
+        sessionStorage.removeItem(TOKEN_KEY);
+      }
+      $("globalError").textContent = `Error: ${err.message}`;
+    }
+  }
+
+  function renderTeachers(teachers) {
+    $("teachersTableBody").innerHTML = teachers.length
+      ? teachers.map((t) => `<tr>
+          <td><strong>${esc(t.teacher_id)}</strong></td>
+          <td>${esc(t.name)}</td>
+          <td>${esc(t.tenant_id)}</td>
+          <td class="muted">${esc((t.created_at || "").slice(0, 19).replace("T", " "))}</td>
+          <td class="actions">
+            <button class="small secondary" data-rotate="${esc(t.teacher_id)}">New Token</button>
+            <button class="small danger" data-del-teacher="${esc(t.teacher_id)}">Delete</button>
+          </td>
+        </tr>`).join("")
+      : '<tr><td colspan="5" class="muted">No teachers yet.</td></tr>';
+
+    $("teachersTableBody").querySelectorAll("[data-rotate]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const r = await api(`/admin/teachers/${encodeURIComponent(btn.dataset.rotate)}/rotate-token`, { method: "POST" });
+          showTeacherToken(r.token);
+        } catch (err) {
+          $("teacherStatus").className = "status err";
+          $("teacherStatus").textContent = err.message;
+        }
+      };
+    });
+    $("teachersTableBody").querySelectorAll("[data-del-teacher]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm(`Delete teacher ${btn.dataset.delTeacher}?`)) return;
+        try {
+          await api(`/admin/teachers/${encodeURIComponent(btn.dataset.delTeacher)}`, { method: "DELETE" });
+          loadAll();
+        } catch (err) {
+          $("teacherStatus").className = "status err";
+          $("teacherStatus").textContent = err.message;
+        }
+      };
+    });
+    $("exTeacher").innerHTML = `<option value="">-- Admin / default --</option>` +
+      teachers.map((t) => `<option value="${esc(t.teacher_id)}">${esc(t.name)} (${esc(t.teacher_id)})</option>`).join("");
+  }
+
+  function showTeacherToken(tok, tenantCreds) {
+    $("newTeacherTokenValue").textContent = tok;
+    if (tenantCreds && tenantCreds.key_id && tenantCreds.secret) {
+      $("newTenantKeyId").textContent = tenantCreds.key_id;
+      $("newTenantSecret").textContent = tenantCreds.secret;
+      $("newTenantCredsRow").classList.remove("hidden");
+    } else {
+      $("newTenantCredsRow").classList.add("hidden");
+    }
+    $("newTeacherTokenBanner").classList.remove("hidden");
+  }
+
+  let shadowTarget = null;
+
+  function renderShadowReport(r) {
+    const box = $("shadowReportBox");
+    if (!r) {
+      box.innerHTML = "";
+      return;
+    }
+    const u = r.test_usage || {};
+    const diffs = (r.disagreements || []).slice(0, 25);
+    const diffRows = diffs.length
+      ? diffs.map((d) => `<tr>
+          <td>${esc(d.question_id)} / ${esc(d.student_id)}</td>
+          <td class="num">${d.main_score} / ${d.max_score}</td>
+          <td class="num"><strong>${d.test_score} / ${d.max_score}</strong></td>
+          <td class="num">${d.delta > 0 ? "+" : ""}${d.delta}</td>
+          <td class="muted">${esc(d.answer_preview || "")}</td>
+          <td class="muted">${esc(d.main_reason || "")}</td>
+          <td class="muted">${esc(d.test_reason || "")}</td>
+        </tr>`).join("")
+      : '<tr><td colspan="7" class="muted">No score disagreements found!</td></tr>';
+    box.innerHTML = `
+      <div class="subtitle" style="margin-bottom:8px;">
+        <strong>Main:</strong> ${esc((r.main_providers || []).join(", "))} / ${esc((r.main_models || []).join(", "))} &nbsp;|&nbsp;
+        <strong>Test:</strong> ${esc(r.test_provider)} / ${esc(r.test_model)} &nbsp;|&nbsp;
+        <strong>Compared:</strong> ${r.total_compared} &nbsp;|&nbsp;
+        <strong>Exact Match:</strong> ${r.exact_match_pct}% (${r.exact_matches}/${r.total_compared}) &nbsp;|&nbsp;
+        <strong>MAE:</strong> ${r.mean_abs_error} &nbsp;|&nbsp;
+        <strong>Avg Δ:</strong> ${r.avg_score_delta > 0 ? "+" : ""}${r.avg_score_delta} &nbsp;|&nbsp;
+        <strong>Test Tokens:</strong> ${fmt(u.total_tokens || 0)}
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Q / Student</th><th class="num">Main</th><th class="num">Test</th><th class="num">Δ</th><th>Answer</th><th>Main Reason</th><th>Test Reason</th></tr></thead>
+          <tbody>${diffRows}</tbody>
+        </table>
+      </div>`;
+  }
+
+  function renderExamDefs(exams) {
+    const isAdmin = currentRole === "admin";
+    $("examDefsBody").innerHTML = exams.length
+      ? exams.map((e) => {
+          const ref = esc(JSON.stringify({ tenant_id: e.tenant_id, exam_id: e.exam_id, provider: e.provider || "", model: e.model || "" }));
+          const modelLabel = (e.provider || e.model) ? `${esc(e.provider || "default")} / ${esc(e.model || "default")}` : '<span class="muted">global default</span>';
+          const adminBtns = isAdmin
+            ? `<button class="small secondary" data-model-exam='${ref}'>Set Model</button> <button class="small secondary" data-shadow-exam='${ref}'>Compare</button> `
+            : "";
+          return `<tr>
+            <td><strong>${esc(e.tenant_id)}</strong> / ${esc(e.exam_id)}</td>
+            <td>${esc(e.title)}</td>
+            <td>${esc(e.teacher_id || "—")}</td>
+            <td><span class="badge">MCQ ${e.counts.mcq}</span> <span class="badge">Bool ${e.counts.bool}</span> <span class="badge">Essay ${e.counts.essay}</span></td>
+            <td>${modelLabel}</td>
+            <td class="num"><strong>${e.total_score}</strong></td>
+            <td class="muted">${esc(e.created_by_role)}</td>
+            <td class="actions">${adminBtns}<button class="small danger" data-del-exam='${ref}'>Delete</button></td>
+          </tr>`;
+        }).join("")
+      : '<tr><td colspan="8" class="muted">No exams yet. Click "+ Make Exam" to create one.</td></tr>';
+
+    $("examDefsBody").querySelectorAll("[data-model-exam]").forEach((btn) => {
+      btn.onclick = async () => {
+        const info = JSON.parse(btn.dataset.modelExam);
+        const provider = prompt(`Provider for ${info.tenant_id}/${info.exam_id} (e.g. openrouter, wafer, deepseek_direct, google_ai_studio):`, info.provider || $("globalProvider").value || "openrouter");
+        if (!provider || !provider.trim()) return;
+        const model = prompt(`Model for ${info.tenant_id}/${info.exam_id}:`, info.model || $("globalModel").value || "deepseek/deepseek-v4.1-flash-1214");
+        if (!model || !model.trim()) return;
+        try {
+          await api(`/admin/exams/${encodeURIComponent(info.tenant_id)}/${encodeURIComponent(info.exam_id)}/model`, {
+            method: "PUT",
+            body: JSON.stringify({ provider: provider.trim(), model: model.trim() }),
+          });
+          $("examActionStatus").className = "status ok";
+          $("examActionStatus").textContent = `Updated ${info.tenant_id}/${info.exam_id} → ${provider.trim()} / ${model.trim()}`;
+          loadAll();
+        } catch (err) {
+          $("examActionStatus").className = "status err";
+          $("examActionStatus").textContent = err.message;
+        }
+      };
+    });
+
+    $("examDefsBody").querySelectorAll("[data-shadow-exam]").forEach((btn) => {
+      btn.onclick = async () => {
+        const info = JSON.parse(btn.dataset.shadowExam);
+        shadowTarget = info;
+        $("shadowTargetLabel").textContent = `${info.tenant_id}/${info.exam_id}`;
+        $("shadowModel").value = $("shadowModel").value || $("globalModel").value || "gemma-4-26b-a4b-it";
+        $("shadowStatus").className = "status";
+        $("shadowStatus").textContent = "";
+        $("shadowReportBox").innerHTML = "";
+        $("shadowPanel").classList.remove("hidden");
+        try {
+          const prev = await api(`/admin/exams/${encodeURIComponent(info.tenant_id)}/${encodeURIComponent(info.exam_id)}/shadow-compare`);
+          renderShadowReport(prev);
+        } catch (_e) { /* no previous report yet */ }
+      };
+    });
+
+    $("examDefsBody").querySelectorAll("[data-del-exam]").forEach((btn) => {
+      btn.onclick = async () => {
+        const { tenant_id, exam_id } = JSON.parse(btn.dataset.delExam);
+        if (!confirm(`Delete exam ${tenant_id}/${exam_id}?`)) return;
+        try {
+          await api(`/admin/exams/${encodeURIComponent(tenant_id)}/${encodeURIComponent(exam_id)}`, { method: "DELETE" });
+          loadAll();
+        } catch (err) {
+          $("globalError").textContent = err.message;
+        }
+      };
+    });
+  }
+
+  function renderTeacherPreview() {
+    const box = $("teacherParsedPreview");
+    if (!draftQuestions.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `<h3>Parsed Preview (${draftQuestions.length} question${draftQuestions.length === 1 ? "" : "s"})</h3>` +
+      draftQuestions.map((q, i) => {
+        if (q.type === "essay") {
+          const total = (q.rubrics || []).reduce((s, r) => s + Number(r.score || 0), 0);
+          return `<div class="q-card"><strong>Q${i + 1} · Essay (${total} pts):</strong> ${esc(q.header)}<div class="muted" style="font-size:0.82rem; margin-top:4px;">${(q.rubrics || []).map((r) => `• ${esc(r.question)} (<strong>${r.score}</strong>)`).join("<br/>")}</div></div>`;
+        }
+        return `<div class="q-card"><strong>Q${i + 1} · ${q.type.toUpperCase()} (${q.score} pts):</strong> ${esc(q.header)}</div>`;
+      }).join("");
+  }
+
+  // -------------------- ADMIN-ONLY MANUAL BUILDER --------------------
+  function makeMcq() {
+    return {
+      type: "mcq", header: "",
+      options: [{ id: "A", text: "" }, { id: "B", text: "" }, { id: "C", text: "" }, { id: "D", text: "" }],
+      allow_multiple: false, max_choices: 1, correct_option_ids: ["A"], score: 1,
+    };
+  }
+  function makeBool() { return { type: "bool", header: "", correct_answer: true, score: 1 }; }
+  function makeEssay() { return { type: "essay", header: "", rubrics: [{ id: "R1", question: "", score: 1 }] }; }
+  function nextLetter(options) {
+    const used = new Set(options.map((o) => o.id));
+    for (let i = 0; i < 26; i++) {
+      const ch = String.fromCharCode(65 + i);
+      if (!used.has(ch)) return ch;
+    }
+    return `O${options.length + 1}`;
+  }
+
+  function renderDraftQuestions() {
+    if (currentPrincipal?.role !== "admin") {
+      renderTeacherPreview();
+      return;
+    }
+    const root = $("questionsList");
+    if (!draftQuestions.length) {
+      root.innerHTML = '<div class="muted" style="padding: 8px 0;">No questions added yet. Paste above or click MCQ / Bool / Essay.</div>';
+      return;
+    }
+    root.innerHTML = draftQuestions.map((q, qi) => {
+      if (q.type === "mcq") {
+        const n = q.options.length;
+        const maxOpts = [];
+        for (let k = 2; k <= n; k++) maxOpts.push(`<option value="${k}" ${q.max_choices === k ? "selected" : ""}>${k}</option>`);
+        return `<div class="q-card">
+          <div class="section-head">
+            <h3>Q${qi + 1} · MCQ</h3>
+            <div class="actions">
+              <label class="subtitle">Score <input type="number" step="0.5" min="0.25" style="width:70px" data-qscore="${qi}" value="${q.score}" /></label>
+              <button class="small danger" data-remove-q="${qi}">Remove</button>
+            </div>
+          </div>
+          <input type="text" style="width:100%; margin-bottom:8px; background:#fff;" placeholder="Question header..." data-qheader="${qi}" value="${esc(q.header)}" />
+          <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin-bottom:8px; font-size:0.84rem;">
+            <label><input type="checkbox" data-qmulti="${qi}" ${q.allow_multiple ? "checked" : ""} /> Allow multiple choices</label>
+            ${q.allow_multiple ? `<label>Max choices (2–${n}): <select data-qmax="${qi}">${maxOpts.join("")}</select></label>` : ""}
+          </div>
+          ${q.options.map((opt, oi) => `
+            <div class="opt-row">
+              <input type="${q.allow_multiple ? "checkbox" : "radio"}" name="cor_${qi}" data-qcor="${qi}" data-oid="${esc(opt.id)}" ${q.correct_option_ids.includes(opt.id) ? "checked" : ""} />
+              <span class="badge">${esc(opt.id)}</span>
+              <input type="text" placeholder="Option text..." data-qopt="${qi}:${oi}" value="${esc(opt.text)}" />
+              ${q.options.length > 2 ? `<button class="small secondary" data-rm-opt="${qi}:${oi}">×</button>` : ""}
+            </div>
+          `).join("")}
+          <div style="margin-top:8px;"><button class="small secondary" data-add-opt="${qi}">+ Add Option</button></div>
+        </div>`;
+      }
+      if (q.type === "bool") {
+        return `<div class="q-card">
+          <div class="section-head">
+            <h3>Q${qi + 1} · True / False</h3>
+            <div class="actions">
+              <label class="subtitle">Score <input type="number" step="0.5" min="0.25" style="width:70px" data-qscore="${qi}" value="${q.score}" /></label>
+              <button class="small danger" data-remove-q="${qi}">Remove</button>
+            </div>
+          </div>
+          <input type="text" style="width:100%; margin-bottom:8px; background:#fff;" placeholder="Statement..." data-qheader="${qi}" value="${esc(q.header)}" />
+          <div style="display:flex; gap:18px; font-size:0.9rem;">
+            <label><input type="radio" name="bool_${qi}" data-qbool="${qi}" value="true" ${q.correct_answer ? "checked" : ""} /> True</label>
+            <label><input type="radio" name="bool_${qi}" data-qbool="${qi}" value="false" ${!q.correct_answer ? "checked" : ""} /> False</label>
+          </div>
+        </div>`;
+      }
+      const total = q.rubrics.reduce((s, r) => s + (Number(r.score) || 0), 0);
+      return `<div class="q-card">
+        <div class="section-head">
+          <h3>Q${qi + 1} · Essay (${total} pts)</h3>
+          <button class="small danger" data-remove-q="${qi}">Remove</button>
+        </div>
+        <input type="text" style="width:100%; margin-bottom:8px; background:#fff;" placeholder="Essay question header..." data-qheader="${qi}" value="${esc(q.header)}" />
+        ${q.rubrics.map((r, ri) => `
+          <div class="opt-row">
+            <span class="badge">${esc(r.id)}</span>
+            <input type="text" placeholder="Boolean check (e.g. Does the answer include X?)" data-rq="${qi}:${ri}" value="${esc(r.question)}" />
+            <input type="number" step="0.5" min="0.25" style="width:72px" data-rs="${qi}:${ri}" value="${r.score}" />
+            ${q.rubrics.length > 1 ? `<button class="small secondary" data-rm-rub="${qi}:${ri}">×</button>` : ""}
+          </div>
+        `).join("")}
+        <div style="margin-top:8px;"><button class="small secondary" data-add-rub="${qi}">+ Add Rubric Box</button></div>
+      </div>`;
+    }).join("");
+
+    root.querySelectorAll("[data-remove-q]").forEach((el) => el.onclick = () => { draftQuestions.splice(+el.dataset.removeQ, 1); renderDraftQuestions(); });
+    root.querySelectorAll("[data-qheader]").forEach((el) => el.oninput = () => { draftQuestions[+el.dataset.qheader].header = el.value; });
+    root.querySelectorAll("[data-qscore]").forEach((el) => el.oninput = () => { draftQuestions[+el.dataset.qscore].score = Number(el.value) || 1; });
+    root.querySelectorAll("[data-qmulti]").forEach((el) => el.onchange = () => {
+      const q = draftQuestions[+el.dataset.qmulti];
+      q.allow_multiple = el.checked;
+      q.max_choices = el.checked ? Math.min(q.options.length, Math.max(2, q.correct_option_ids.length)) : 1;
+      if (!el.checked && q.correct_option_ids.length > 1) q.correct_option_ids = [q.correct_option_ids[0]];
+      renderDraftQuestions();
+    });
+    root.querySelectorAll("[data-qmax]").forEach((el) => el.onchange = () => { draftQuestions[+el.dataset.qmax].max_choices = Number(el.value); });
+    root.querySelectorAll("[data-qopt]").forEach((el) => el.oninput = () => {
+      const [qi, oi] = el.dataset.qopt.split(":").map(Number);
+      draftQuestions[qi].options[oi].text = el.value;
+    });
+    root.querySelectorAll("[data-qcor]").forEach((el) => el.onchange = () => {
+      const q = draftQuestions[+el.dataset.qcor];
+      const oid = el.dataset.oid;
+      if (q.allow_multiple) {
+        if (el.checked && !q.correct_option_ids.includes(oid)) q.correct_option_ids.push(oid);
+        if (!el.checked) q.correct_option_ids = q.correct_option_ids.filter((x) => x !== oid);
+      } else { q.correct_option_ids = [oid]; }
+    });
+    root.querySelectorAll("[data-add-opt]").forEach((el) => el.onclick = () => {
+      const q = draftQuestions[+el.dataset.addOpt];
+      q.options.push({ id: nextLetter(q.options), text: "" });
+      renderDraftQuestions();
+    });
+    root.querySelectorAll("[data-rm-opt]").forEach((el) => el.onclick = () => {
+      const [qi, oi] = el.dataset.rmOpt.split(":").map(Number);
+      const q = draftQuestions[qi];
+      const removedId = q.options[oi].id;
+      q.options.splice(oi, 1);
+      q.correct_option_ids = q.correct_option_ids.filter((x) => x !== removedId);
+      if (!q.correct_option_ids.length) q.correct_option_ids = [q.options[0].id];
+      if (q.allow_multiple) q.max_choices = Math.max(2, Math.min(q.max_choices, q.options.length));
+      renderDraftQuestions();
+    });
+    root.querySelectorAll("[data-qbool]").forEach((el) => el.onchange = () => { draftQuestions[+el.dataset.qbool].correct_answer = el.value === "true"; });
+    root.querySelectorAll("[data-rq]").forEach((el) => el.oninput = () => {
+      const [qi, ri] = el.dataset.rq.split(":").map(Number);
+      draftQuestions[qi].rubrics[ri].question = el.value;
+    });
+    root.querySelectorAll("[data-rs]").forEach((el) => el.oninput = () => {
+      const [qi, ri] = el.dataset.rs.split(":").map(Number);
+      draftQuestions[qi].rubrics[ri].score = Number(el.value) || 1;
+      renderDraftQuestions();
+    });
+    root.querySelectorAll("[data-add-rub]").forEach((el) => el.onclick = () => {
+      const q = draftQuestions[+el.dataset.addRub];
+      q.rubrics.push({ id: `R${q.rubrics.length + 1}`, question: "", score: 1 });
+      renderDraftQuestions();
+    });
+    root.querySelectorAll("[data-rm-rub]").forEach((el) => el.onclick = () => {
+      const [qi, ri] = el.dataset.rmRub.split(":").map(Number);
+      draftQuestions[qi].rubrics.splice(ri, 1);
+      renderDraftQuestions();
+    });
+  }
+
+  function openOverrideModal(e) {
+    editingExam = e;
+    $("modalTitle").textContent = `Override: ${e.tenant_id} / ${e.exam_id}`;
+    $("modalProvider").value = e.provider_primary || "openrouter";
+    $("modalModel").value = e.model_slug || "";
+    $("modalBudget").value = e.daily_token_budget || 0;
+    $("modalStatus").textContent = "";
+    $("examModal").style.display = "flex";
+  }
+
+  async function resetExam(e) {
+    if (!confirm(`Reset today's token usage for ${e.tenant_id} / ${e.exam_id}?`)) return;
+    try {
+      await api(`/admin/exam-boxes/${encodeURIComponent(e.tenant_id)}/${encodeURIComponent(e.exam_id)}/token-usage/reset`, { method: "POST" });
+      loadAll();
+    } catch (err) {
+      $("globalError").textContent = `Reset failed: ${err.message}`;
+    }
+  }
+
+  $("connectBtn").onclick = loadAll;
+  $("refreshBtn").onclick = loadAll;
+  $("saveLlmBtn").onclick = async () => {
+    const provider = $("customProvider").value.trim() || $("globalProvider").value;
+    const model = $("globalModel").value.trim();
+    const body = {
+      provider,
+      model,
+      parser_provider: $("parserProvider").value,
+      parser_model: $("parserModel").value.trim() || model,
+    };
+    const key = $("apiKeyInput").value.trim();
+    if (key) body.api_key = key;
+    const dskey = $("deepseekApiKeyInput").value.trim();
+    if (dskey) body.deepseek_api_key = dskey;
+    const gkey = $("googleApiKeyInput").value.trim();
+    if (gkey) body.google_api_key = gkey;
+    try {
+      const r = await api("/admin/llm-settings", { method: "PUT", body: JSON.stringify(body) });
+      $("llmStatus").className = "status ok";
+      $("llmStatus").textContent = `Saved: Grading ${r.provider}/${r.model} · Parser ${r.parser_provider}/${r.parser_model}`;
+      $("apiKeyStatus").textContent = r.has_api_key ? `(saved: ${r.api_key_masked})` : "(not set)";
+      $("apiKeyInput").value = "";
+      $("deepseekApiKeyStatus").textContent = r.has_deepseek_api_key ? `(saved: ${r.deepseek_api_key_masked})` : "(not set)";
+      $("deepseekApiKeyInput").value = "";
+      $("googleApiKeyStatus").textContent = r.has_google_api_key ? `(saved: ${r.google_api_key_masked})` : "(not set)";
+      $("googleApiKeyInput").value = "";
+      loadAll();
+    } catch (err) {
+      $("llmStatus").className = "status err";
+      $("llmStatus").textContent = `Failed: ${err.message}`;
+    }
+  };
+  $("clearApiKeyBtn").onclick = async () => {
+    if (!confirm("Clear the saved OpenRouter API key?")) return;
+    const provider = $("customProvider").value.trim() || $("globalProvider").value;
+    const model = $("globalModel").value.trim();
+    try {
+      await api("/admin/llm-settings", {
+        method: "PUT",
+        body: JSON.stringify({ provider, model, parser_provider: $("parserProvider").value, parser_model: $("parserModel").value.trim() || model, clear_api_key: true }),
+      });
+      loadAll();
+    } catch (err) {
+      $("llmStatus").className = "status err";
+      $("llmStatus").textContent = err.message;
+    }
+  };
+  $("clearDeepseekApiKeyBtn").onclick = async () => {
+    if (!confirm("Clear the saved DeepSeek Direct API key?")) return;
+    const provider = $("customProvider").value.trim() || $("globalProvider").value;
+    const model = $("globalModel").value.trim();
+    try {
+      await api("/admin/llm-settings", {
+        method: "PUT",
+        body: JSON.stringify({ provider, model, parser_provider: $("parserProvider").value, parser_model: $("parserModel").value.trim() || model, clear_deepseek_api_key: true }),
+      });
+      loadAll();
+    } catch (err) {
+      $("llmStatus").className = "status err";
+      $("llmStatus").textContent = err.message;
+    }
+  };
+  $("clearGoogleApiKeyBtn").onclick = async () => {
+    if (!confirm("Clear the saved Google AI Studio API key?")) return;
+    const provider = $("customProvider").value.trim() || $("globalProvider").value;
+    const model = $("globalModel").value.trim();
+    try {
+      await api("/admin/llm-settings", {
+        method: "PUT",
+        body: JSON.stringify({ provider, model, parser_provider: $("parserProvider").value, parser_model: $("parserModel").value.trim() || model, clear_google_api_key: true }),
+      });
+      loadAll();
+    } catch (err) {
+      $("llmStatus").className = "status err";
+      $("llmStatus").textContent = err.message;
+    }
+  };
+  $("closeShadowPanelBtn").onclick = () => $("shadowPanel").classList.add("hidden");
+  $("loadShadowBtn").onclick = async () => {
+    if (!shadowTarget) return;
+    try {
+      const r = await api(`/admin/exams/${encodeURIComponent(shadowTarget.tenant_id)}/${encodeURIComponent(shadowTarget.exam_id)}/shadow-compare`);
+      $("shadowStatus").className = "status ok";
+      $("shadowStatus").textContent = `Loaded report from ${r.ran_at || "last run"}`;
+      renderShadowReport(r);
+    } catch (err) {
+      $("shadowStatus").className = "status err";
+      $("shadowStatus").textContent = err.message;
+    }
+  };
+  $("runShadowBtn").onclick = async () => {
+    if (!shadowTarget) return;
+    const test_provider = $("shadowProvider").value;
+    const test_model = $("shadowModel").value.trim();
+    const limit_per_question = Number($("shadowLimit").value) || 50;
+    if (!test_model) {
+      $("shadowStatus").className = "status err";
+      $("shadowStatus").textContent = "Enter a test model name.";
+      return;
+    }
+    $("shadowStatus").className = "status";
+    $("shadowStatus").textContent = "Running dual-grade comparison (main student grades will NOT be changed)...";
+    try {
+      const r = await api(`/admin/exams/${encodeURIComponent(shadowTarget.tenant_id)}/${encodeURIComponent(shadowTarget.exam_id)}/shadow-compare`, {
+        method: "POST",
+        body: JSON.stringify({ test_provider, test_model, limit_per_question, batch_size: 20 }),
+      });
+      $("shadowStatus").className = "status ok";
+      $("shadowStatus").textContent = `Done: ${r.exact_match_pct}% exact match (${r.exact_matches}/${r.total_compared}), MAE ${r.mean_abs_error}`;
+      renderShadowReport(r);
+    } catch (err) {
+      $("shadowStatus").className = "status err";
+      $("shadowStatus").textContent = err.message;
+    }
+  };
+  $("togglePauseBtn").onclick = async () => {
+    try {
+      await api("/admin/pause", { method: "POST", body: JSON.stringify({ scope: "global", paused: !globalPaused }) });
+      loadAll();
+    } catch (err) { $("globalError").textContent = err.message; }
+  };
+  $("addTeacherBtn").onclick = async () => {
+    const name = $("newTeacherName").value.trim();
+    if (!name) return;
+    const payload = { name };
+    if ($("newTeacherId").value.trim()) payload.teacher_id = $("newTeacherId").value.trim();
+    if ($("newTeacherTenant").value.trim()) payload.tenant_id = $("newTeacherTenant").value.trim();
+    try {
+      const r = await api("/admin/teachers", { method: "POST", body: JSON.stringify(payload) });
+      $("newTeacherName").value = ""; $("newTeacherId").value = ""; $("newTeacherTenant").value = "";
+      $("teacherStatus").className = "status ok";
+      $("teacherStatus").textContent = `Created teacher ${r.teacher.teacher_id}`;
+      showTeacherToken(r.token, r.tenant_credentials);
+      loadAll();
+    } catch (err) {
+      $("teacherStatus").className = "status err";
+      $("teacherStatus").textContent = err.message;
+    }
+  };
+  $("copyTeacherTokenBtn").onclick = () => {
+    navigator.clipboard?.writeText($("newTeacherTokenValue").textContent || "");
+    $("copyTeacherTokenBtn").textContent = "Copied!";
+    setTimeout(() => { $("copyTeacherTokenBtn").textContent = "Copy"; }, 1200);
+  };
+
+  $("openMakeExamBtn").onclick = () => {
+    draftQuestions = [];
+    $("exId").value = ""; $("exTitle").value = ""; $("rubricRawText").value = "";
+    $("parseStatus").textContent = ""; $("makeExamStatus").textContent = "";
+    renderDraftQuestions();
+    $("makeExamModal").style.display = "flex";
+  };
+  $("closeMakeExamBtn").onclick = () => { $("makeExamModal").style.display = "none"; };
+  $("cancelMakeExamBtn").onclick = () => { $("makeExamModal").style.display = "none"; };
+  $("addMcqBtn").onclick = () => { draftQuestions.push(makeMcq()); renderDraftQuestions(); };
+  $("addBoolBtn").onclick = () => { draftQuestions.push(makeBool()); renderDraftQuestions(); };
+  $("addEssayBtn").onclick = () => { draftQuestions.push(makeEssay()); renderDraftQuestions(); };
+
+  async function parseTextBox() {
+    const raw_text = $("rubricRawText").value.trim();
+    if (!raw_text) return false;
+    $("parseStatus").textContent = "Parsing...";
+    const r = await api("/admin/exams/parse-rubric", { method: "POST", body: JSON.stringify({ raw_text }) });
+    draftQuestions = currentPrincipal?.role === "admin"
+      ? draftQuestions.concat(r.questions || [])
+      : (r.questions || []);
+    renderDraftQuestions();
+    $("parseStatus").textContent = `Parsed ${(r.questions || []).length} question(s) via ${r.source}.`;
+    return draftQuestions.length > 0;
+  }
+
+  $("parseRubricBtn").onclick = async () => {
+    try { await parseTextBox(); }
+    catch (err) { $("parseStatus").textContent = `Parse error: ${err.message}`; }
+  };
+
+  $("saveExamBtn").onclick = async () => {
+    const exam_id = $("exId").value.trim();
+    const title = $("exTitle").value.trim();
+    if (!exam_id || !title) {
+      $("makeExamStatus").className = "status err";
+      $("makeExamStatus").textContent = "Exam ID and Title are required.";
+      return;
+    }
+    try {
+      // For teachers (or admins who didn't click Parse yet), auto-parse the big box on save.
+      if (!draftQuestions.length && $("rubricRawText").value.trim()) {
+        await parseTextBox();
+      }
+      if (!draftQuestions.length) {
+        $("makeExamStatus").className = "status err";
+        $("makeExamStatus").textContent = "Add or paste at least one question.";
+        return;
+      }
+      const payload = { exam_id, title, questions: draftQuestions };
+      if (currentPrincipal?.role === "admin" && $("exTeacher").value) payload.teacher_id = $("exTeacher").value;
+      await api("/admin/exams", { method: "POST", body: JSON.stringify(payload) });
+      $("makeExamModal").style.display = "none";
+      loadAll();
+    } catch (err) {
+      $("makeExamStatus").className = "status err";
+      $("makeExamStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  $("modalCancel").onclick = () => { $("examModal").style.display = "none"; };
+  $("modalSave").onclick = async () => {
+    if (!editingExam) return;
+    try {
+      await api(`/admin/exam-boxes/${encodeURIComponent(editingExam.tenant_id)}/${encodeURIComponent(editingExam.exam_id)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          provider_primary: $("modalProvider").value.trim(),
+          model_slug: $("modalModel").value.trim(),
+          daily_token_budget: Number($("modalBudget").value) || 0,
+        }),
+      });
+      $("examModal").style.display = "none";
+      loadAll();
+    } catch (err) {
+      $("modalStatus").className = "status err";
+      $("modalStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  // ---- Tenants & Webhooks (admin-only) ----
+  async function loadTenants() {
+    const tbody = $("tenantsTableBody");
+    if (!tbody) return;
+    try {
+      const data = await api("/admin/tenants");
+      const list = data.tenants || [];
+      if (!list.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="muted">No tenants yet. Create one above to onboard a teacher site.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = list.map((t) => {
+        const pausedBadge = t.paused
+          ? `<span class="badge warn">paused</span>`
+          : `<span class="badge ok">active</span>`;
+        const wh = t.webhook_url ? `<span class="mono">${esc(t.webhook_url)}</span>` : `<span class="muted">none</span>`;
+        return `
+          <tr>
+            <td><strong>${esc(t.name)}</strong><div class="muted mono">${esc(t.tenant_id)}</div></td>
+            <td class="mono">${esc(t.key_id)}</td>
+            <td>${pausedBadge}</td>
+            <td>${wh}</td>
+            <td style="white-space:nowrap;">
+              <button class="small secondary" onclick="editTenantWebhook('${esc(t.tenant_id)}','${esc(t.webhook_url || "")}')">Webhook</button>
+              <button class="small secondary" onclick="toggleTenantPause('${esc(t.tenant_id)}',${t.paused ? "false" : "true"})">${t.paused ? "Resume" : "Pause"}</button>
+              <button class="small danger" onclick="rotateTenantSecret('${esc(t.tenant_id)}')">Rotate Secret</button>
+            </td>
+          </tr>`;
+      }).join("");
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="muted">Failed to load tenants: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  window.editTenantWebhook = async (tenantId, currentUrl) => {
+    const nextUrl = prompt(`Webhook HTTPS URL for "${tenantId}" (leave blank to clear):`, currentUrl);
+    if (nextUrl === null) return;
+    try {
+      await api(`/admin/tenants/${encodeURIComponent(tenantId)}/webhook`, {
+        method: "PUT",
+        body: JSON.stringify({ webhook_url: nextUrl.trim() || null }),
+      });
+      $("tenantStatus").className = "status ok";
+      $("tenantStatus").textContent = `Updated webhook for ${tenantId}.`;
+      loadTenants();
+    } catch (err) {
+      $("tenantStatus").className = "status err";
+      $("tenantStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  window.toggleTenantPause = async (tenantId, paused) => {
+    try {
+      await api(`/admin/tenants/${encodeURIComponent(tenantId)}/pause`, {
+        method: "POST",
+        body: JSON.stringify({ paused }),
+      });
+      $("tenantStatus").className = "status ok";
+      $("tenantStatus").textContent = `${tenantId} ${paused ? "paused" : "resumed"}.`;
+      loadTenants();
+    } catch (err) {
+      $("tenantStatus").className = "status err";
+      $("tenantStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  window.rotateTenantSecret = async (tenantId) => {
+    if (!confirm(`Rotate HMAC secret for "${tenantId}"? The old secret will stop working immediately.`)) return;
+    try {
+      const res = await api(`/admin/tenants/${encodeURIComponent(tenantId)}/rotate-secret`, { method: "POST" });
+      $("tenantStatus").className = "status ok";
+      $("tenantStatus").textContent = `New secret for ${tenantId} (copy now — shown once): ${res.secret}`;
+      loadTenants();
+    } catch (err) {
+      $("tenantStatus").className = "status err";
+      $("tenantStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("refreshTenantsBtn")) $("refreshTenantsBtn").onclick = () => loadTenants();
+  if ($("createTenantBtn")) $("createTenantBtn").onclick = async () => {
+    const tenant_id = $("newTenantId").value.trim();
+    const name = $("newTenantName").value.trim();
+    const webhook_url = $("newTenantWebhook").value.trim() || null;
+    if (!tenant_id || !name) {
+      $("tenantStatus").className = "status err";
+      $("tenantStatus").textContent = "Tenant ID and Display Name are required.";
+      return;
+    }
+    try {
+      const res = await api("/admin/tenants", {
+        method: "POST",
+        body: JSON.stringify({ tenant_id, name, webhook_url }),
+      });
+      $("tenantStatus").className = "status ok";
+      $("tenantStatus").textContent = `Created ${res.tenant_id} | key_id: ${res.key_id} | secret (copy now): ${res.secret}`;
+      $("newTenantId").value = "";
+      $("newTenantName").value = "";
+      $("newTenantWebhook").value = "";
+      loadTenants();
+    } catch (err) {
+      $("tenantStatus").className = "status err";
+      $("tenantStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  // ---- Ops Inspector (Dead-Letter / Audit Log / Overrides) ----
+  let activeOpsTab = "dead-letter";
+  function setOpsTabButtons(tab) {
+    activeOpsTab = tab;
+    [["opsTabDeadLetter", "dead-letter"], ["opsTabAudit", "audit"], ["opsTabOverrides", "overrides"]].forEach(([id, key]) => {
+      const btn = $(id);
+      if (btn) btn.className = key === tab ? "small" : "small secondary";
+    });
+  }
+
+  async function loadOpsTab(tab) {
+    setOpsTabButtons(tab);
+    const box = $("opsContent");
+    const statusEl = $("opsStatus");
+    if (!box) return;
+    box.innerHTML = `<div class="muted">Loading...</div>`;
+    if (statusEl) statusEl.textContent = "";
+    try {
+      if (tab === "dead-letter") {
+        const data = await api("/admin/dead-letter?limit=50");
+        const rows = data.submissions || data.items || data.dead_letter || [];
+        if (!rows.length) { box.innerHTML = `<div class="muted">No dead-lettered submissions.</div>`; return; }
+        box.innerHTML = `<table><thead><tr><th>Submission</th><th>Question</th><th>Attempts</th><th>Last Error</th></tr></thead><tbody>` +
+          rows.map(r => `<tr><td class="mono">${esc(r.submission_id || "")}</td><td class="mono">${esc(r.question_id || "")}</td><td>${esc(r.attempts ?? "")}</td><td>${esc(r.last_error || r.error || "")}</td></tr>`).join("") +
+          `</tbody></table>`;
+      } else if (tab === "audit") {
+        const data = await api("/admin/audit?limit=50");
+        const rows = data.entries || [];
+        if (!rows.length) { box.innerHTML = `<div class="muted">No audit log entries yet.</div>`; return; }
+        box.innerHTML = `<table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead><tbody>` +
+          rows.map(r => `<tr><td class="mono">${esc(r.created_at || "")}</td><td>${esc(r.actor || "")}</td><td class="mono">${esc(r.action || "")}</td><td class="mono">${esc((r.target_type || "") + ":" + (r.target_id || ""))}</td></tr>`).join("") +
+          `</tbody></table>`;
+      } else if (tab === "overrides") {
+        const data = await api("/admin/overrides");
+        const rows = data.overrides || [];
+        if (!rows.length) { box.innerHTML = `<div class="muted">No teacher overrides yet.</div>`; return; }
+        box.innerHTML = `<table><thead><tr><th>ID</th><th>Tenant</th><th>Question</th><th>Backfill</th><th>Action</th></tr></thead><tbody>` +
+          rows.map(r => `<tr><td class="mono">${esc(r.id)}</td><td class="mono">${esc(r.tenant_id || "")}</td><td class="mono">${esc(r.question_id || "")}</td><td>${esc(r.backfill_status || "—")}</td><td><button class="small secondary" onclick="runOverrideBackfill(${Number(r.id)})">Backfill</button></td></tr>`).join("") +
+          `</tbody></table>`;
+      }
+    } catch (err) {
+      box.innerHTML = `<div class="muted">Error loading ${esc(tab)}: ${esc(err.message)}</div>`;
+    }
+  }
+
+  window.runOverrideBackfill = async (overrideId) => {
+    try {
+      const res = await api(`/admin/overrides/${overrideId}/backfill`, { method: "POST" });
+      $("opsStatus").className = "status ok";
+      $("opsStatus").textContent = `Backfill ${overrideId}: ${res.backfill_status} (${res.backfill_total} rows)`;
+      loadOpsTab("overrides");
+    } catch (err) {
+      $("opsStatus").className = "status err";
+      $("opsStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("opsTabDeadLetter")) $("opsTabDeadLetter").onclick = () => loadOpsTab("dead-letter");
+  if ($("opsTabAudit")) $("opsTabAudit").onclick = () => loadOpsTab("audit");
+  if ($("opsTabOverrides")) $("opsTabOverrides").onclick = () => loadOpsTab("overrides");
+
+  if ($("authToken").value.trim()) { loadAll(); loadTenants(); }
+</script>
+</body>
+</html>

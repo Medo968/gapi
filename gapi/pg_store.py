@@ -286,6 +286,22 @@ def _migration_14_pg(cur) -> None:
     )
 
 
+def _migration_15_pg(cur) -> None:
+    """Per-exam token breakdown columns (input, cached input, output, reasoning)."""
+    for col in ("prompt_tokens", "cached_prompt_tokens", "completion_tokens", "reasoning_tokens"):
+        cur.execute(
+            f"ALTER TABLE exam_token_usage ADD COLUMN IF NOT EXISTS {col} INTEGER NOT NULL DEFAULT 0"
+        )
+
+
+def _migration_16_pg(cur) -> None:
+    """Composite index for direct exam/student grade aggregation (eliminates N+1 scan)."""
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_submissions_tenant_student_q "
+        "ON submissions(tenant_id, student_id, question_id)"
+    )
+
+
 PG_MIGRATIONS = (
     (1, PG_SCHEMA_STATEMENTS),
     (2, _migration_2_pg),
@@ -301,6 +317,8 @@ PG_MIGRATIONS = (
     (12, _migration_12_pg),
     (13, _migration_13_pg),
     (14, _migration_14_pg),
+    (15, _migration_15_pg),
+    (16, _migration_16_pg),
 )
 
 _PG_SCHEMA_MIGRATIONS_DDL = (
@@ -386,7 +404,9 @@ class PgStore:
         if not self._dsn:
             raise RuntimeError("PgStore: no DSN available to open a connection")
         import psycopg
-        return psycopg.connect(self._dsn, autocommit=False)
+        # prepare_threshold=None disables client-side prepared statements for
+        # compatibility with PgBouncer transaction pooling (POOL_MODE=transaction).
+        return psycopg.connect(self._dsn, autocommit=False, prepare_threshold=None)
 
     @property
     def conn(self):
@@ -990,13 +1010,16 @@ class PgStore:
         return row[0] if row else None
 
     def enqueue_webhook_event(self, tenant_id, payload, now_iso):
+        is_student_event = '"student_exam_completed"' in (payload or "")
         with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM webhook_outbox WHERE tenant_id = %s AND delivered_at IS NULL AND attempts = 0",
-                (tenant_id,))
-            if cur.fetchone() is not None:
-                self.conn.commit()
-                return None
+            if not is_student_event:
+                cur.execute(
+                    "SELECT 1 FROM webhook_outbox WHERE tenant_id = %s AND delivered_at IS NULL AND attempts = 0 "
+                    "AND payload NOT LIKE %s",
+                    (tenant_id, '%"student_exam_completed"%'))
+                if cur.fetchone() is not None:
+                    self.conn.commit()
+                    return None
             cur.execute(
                 "INSERT INTO webhook_outbox (tenant_id, payload, attempts, next_attempt_at, dead) "
                 "VALUES (%s, %s, 0, %s, false) RETURNING id", (tenant_id, payload, now_iso))
@@ -1303,6 +1326,15 @@ class PgStore:
             cur.execute("SELECT value FROM system_state WHERE key = %s", (key,))
             row = cur.fetchone()
         return row[0] if row else None
+
+    def set_system_state(self, key: str, value: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO system_state (key, value, updated_at) VALUES (%s, %s, NOW()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+                (key, value),
+            )
+        self.conn.commit()
 
     def is_global_paused(self) -> bool:
         val = self.get_system_state("global_paused")
@@ -1648,6 +1680,118 @@ class PgStore:
             "grade": grade_dict,
         }
 
+    def get_student_question_grades(
+        self,
+        tenant_id: str,
+        student_id: str,
+        question_ids,
+    ) -> list[tuple[str, str, Grade]]:
+        qids = list(question_ids)
+        if not qids:
+            return []
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT g.graded_at, s.question_id, g.submission_id, g.item_ids, g.score, "
+                "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+                "g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                "WHERE s.tenant_id = %s AND s.student_id = %s AND s.question_id = ANY(%s) "
+                "ORDER BY s.question_id, s.submission_id",
+                (tenant_id, student_id, qids),
+            )
+            rows = cur.fetchall()
+        out: list[tuple[str, str, Grade]] = []
+        for r in rows:
+            out.append((
+                str(r[0]),
+                r[1],
+                Grade(
+                    submission_id=r[2], item_ids=list(r[3]), score=r[4], max_score=r[5],
+                    reason=r[6], tier=r[7], status=r[8], flags=list(r[9]),
+                    model=r[10], provider=r[11], prompt_version=r[12], rubric_version=r[13],
+                ),
+            ))
+        return out
+
+    def list_exam_grades(
+        self,
+        tenant_id: str,
+        question_ids,
+        student_id: str | None = None,
+    ) -> list[tuple[str, str, str, Grade]]:
+        """Return (graded_at, student_id, question_id, Grade) via a single JOIN."""
+        qids = list(question_ids)
+        if not qids:
+            return []
+        if student_id is not None:
+            sql = (
+                "SELECT g.graded_at, s.student_id, s.question_id, g.submission_id, g.item_ids, g.score, "
+                "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+                "g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                "WHERE s.tenant_id = %s AND s.student_id = %s AND s.question_id = ANY(%s) "
+                "ORDER BY s.student_id, s.question_id, s.submission_id"
+            )
+            params = (tenant_id, student_id, qids)
+        else:
+            sql = (
+                "SELECT g.graded_at, s.student_id, s.question_id, g.submission_id, g.item_ids, g.score, "
+                "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+                "g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                "WHERE s.tenant_id = %s AND s.question_id = ANY(%s) "
+                "ORDER BY s.student_id, s.question_id, s.submission_id"
+            )
+            params = (tenant_id, qids)
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        out: list[tuple[str, str, str, Grade]] = []
+        for r in rows:
+            out.append((
+                str(r[0]),
+                r[1],
+                r[2],
+                Grade(
+                    submission_id=r[3], item_ids=list(r[4]), score=r[5], max_score=r[6],
+                    reason=r[7], tier=r[8], status=r[9], flags=list(r[10]),
+                    model=r[11], provider=r[12], prompt_version=r[13], rubric_version=r[14],
+                ),
+            ))
+        return out
+
+    def list_graded_submissions(
+        self,
+        tenant_id: str,
+        question_id: str,
+        *,
+        limit: int = 200,
+    ) -> list[tuple[Submission, Grade]]:
+        lim = max(0, int(limit))
+        if lim == 0:
+            return []
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.submission_id, s.student_id, s.question_id, s.answer, "
+                "g.item_ids, g.score, g.max_score, g.reason, g.tier, g.status, "
+                "g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                "WHERE s.tenant_id = %s AND s.question_id = %s "
+                "ORDER BY s.submission_id LIMIT %s",
+                (tenant_id, question_id, lim),
+            )
+            rows = cur.fetchall()
+        out: list[tuple[Submission, Grade]] = []
+        for r in rows:
+            sub = Submission(submission_id=r[0], student_id=r[1], question_id=r[2], answer=r[3])
+            g = Grade(
+                submission_id=r[0], item_ids=list(r[4]), score=r[5], max_score=r[6],
+                reason=r[7], tier=r[8], status=r[9], flags=list(r[10]),
+                model=r[11], provider=r[12], prompt_version=r[13], rubric_version=r[14],
+            )
+            out.append((sub, g))
+        return out
+
     # ------------------------------------------------- Task 8: queue ----
     def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
         from datetime import datetime, timedelta, timezone
@@ -1868,20 +2012,116 @@ class PgStore:
             row = cur.fetchone()
         return int(row[0]) if row else 0
 
-    def add_exam_token_usage(self, tenant_id: str, exam_id: str, day: str, tokens: int) -> int:
+    def add_exam_token_usage(
+        self, tenant_id: str, exam_id: str, day: str, tokens: int, *,
+        prompt_tokens: int = 0, cached_prompt_tokens: int = 0,
+        completion_tokens: int = 0, reasoning_tokens: int = 0,
+    ) -> int:
         with self.conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
-                "VALUES (%s, %s, %s, %s, NOW()) "
+                "INSERT INTO exam_token_usage "
+                "(tenant_id, exam_id, day, tokens_used, prompt_tokens, cached_prompt_tokens, "
+                "completion_tokens, reasoning_tokens, last_updated) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW()) "
                 "ON CONFLICT (tenant_id, exam_id, day) DO UPDATE SET "
                 "tokens_used = exam_token_usage.tokens_used + EXCLUDED.tokens_used, "
+                "prompt_tokens = exam_token_usage.prompt_tokens + EXCLUDED.prompt_tokens, "
+                "cached_prompt_tokens = exam_token_usage.cached_prompt_tokens + EXCLUDED.cached_prompt_tokens, "
+                "completion_tokens = exam_token_usage.completion_tokens + EXCLUDED.completion_tokens, "
+                "reasoning_tokens = exam_token_usage.reasoning_tokens + EXCLUDED.reasoning_tokens, "
                 "last_updated = NOW() "
                 "RETURNING tokens_used",
-                (tenant_id, exam_id, day, int(tokens)),
+                (
+                    tenant_id, exam_id, day, int(tokens),
+                    int(prompt_tokens), int(cached_prompt_tokens),
+                    int(completion_tokens), int(reasoning_tokens),
+                ),
             )
             new_total = int(cur.fetchone()[0])
         self.conn.commit()
         return new_total
+
+    def get_exam_token_breakdown(self, tenant_id: str, exam_id: str, day: str | None = None) -> dict:
+        with self.conn.cursor() as cur:
+            if day is not None:
+                cur.execute(
+                    "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(prompt_tokens), 0), "
+                    "COALESCE(SUM(cached_prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
+                    "COALESCE(SUM(reasoning_tokens), 0) "
+                    "FROM exam_token_usage WHERE tenant_id = %s AND exam_id = %s AND day = %s",
+                    (tenant_id, exam_id, day),
+                )
+            else:
+                cur.execute(
+                    "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(prompt_tokens), 0), "
+                    "COALESCE(SUM(cached_prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
+                    "COALESCE(SUM(reasoning_tokens), 0) "
+                    "FROM exam_token_usage WHERE tenant_id = %s AND exam_id = %s",
+                    (tenant_id, exam_id),
+                )
+            row = cur.fetchone()
+        total_tokens, pt, ct, ot, rt = (int(x) for x in row)
+        return {
+            "tokens_used": total_tokens,
+            "prompt_tokens": pt,
+            "cached_prompt_tokens": ct,
+            "fresh_input_tokens": max(0, pt - ct),
+            "completion_tokens": ot,
+            "reasoning_tokens": rt,
+            "cache_hit_ratio": round(ct / pt, 4) if pt > 0 else 0.0,
+        }
+
+    def list_exam_token_stats(self, *, tenant_id: str | None = None, exam_id: str | None = None) -> list[dict]:
+        sql = (
+            "SELECT tenant_id, exam_id, day, tokens_used, prompt_tokens, "
+            "cached_prompt_tokens, completion_tokens, reasoning_tokens "
+            "FROM exam_token_usage WHERE TRUE"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant_id)
+        if exam_id is not None:
+            sql += " AND exam_id = %s"
+            params.append(exam_id)
+        sql += " ORDER BY tenant_id, exam_id, day DESC"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        grouped: dict[tuple[str, str], dict] = {}
+        for t, e, d, tok, pt, ct, ot, rt in rows:
+            g = grouped.setdefault((t, e), {
+                "tenant_id": t,
+                "exam_id": e,
+                "tokens_used": 0,
+                "prompt_tokens": 0,
+                "cached_prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "days": [],
+            })
+            tok, pt, ct, ot, rt = int(tok), int(pt), int(ct), int(ot), int(rt)
+            g["tokens_used"] += tok
+            g["prompt_tokens"] += pt
+            g["cached_prompt_tokens"] += ct
+            g["completion_tokens"] += ot
+            g["reasoning_tokens"] += rt
+            g["days"].append({
+                "day": d,
+                "tokens_used": tok,
+                "prompt_tokens": pt,
+                "cached_prompt_tokens": ct,
+                "fresh_input_tokens": max(0, pt - ct),
+                "completion_tokens": ot,
+                "reasoning_tokens": rt,
+            })
+        result = []
+        for g in grouped.values():
+            pt, ct = g["prompt_tokens"], g["cached_prompt_tokens"]
+            g["fresh_input_tokens"] = max(0, pt - ct)
+            g["cache_hit_ratio"] = round(ct / pt, 4) if pt > 0 else 0.0
+            result.append(g)
+        return result
 
     def get_exam_box_tokens_used_today(self, tenant_id: str, exam_id: str, today: str) -> int:
         return self.get_exam_token_usage(tenant_id, exam_id, today)
@@ -1889,10 +2129,13 @@ class PgStore:
     def reset_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> None:
         with self.conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
-                "VALUES (%s, %s, %s, 0, NOW()) "
+                "INSERT INTO exam_token_usage "
+                "(tenant_id, exam_id, day, tokens_used, prompt_tokens, cached_prompt_tokens, "
+                "completion_tokens, reasoning_tokens, last_updated) "
+                "VALUES (%s, %s, %s, 0, 0, 0, 0, 0, NOW()) "
                 "ON CONFLICT (tenant_id, exam_id, day) DO UPDATE SET "
-                "tokens_used = 0, last_updated = NOW()",
+                "tokens_used = 0, prompt_tokens = 0, cached_prompt_tokens = 0, "
+                "completion_tokens = 0, reasoning_tokens = 0, last_updated = NOW()",
                 (tenant_id, exam_id, day),
             )
         self.conn.commit()

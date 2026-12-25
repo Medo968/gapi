@@ -46,3 +46,6 @@ gapi.egg-info/
 __pycache__/
 *.pyc
 .venv/
+
+dev_run.py
+dev_sign.py

@@ -356,6 +356,16 @@ def _migration_14_sqlite(cur) -> None:
     )
 
 
+def _migration_15_sqlite(cur) -> None:
+    """Per-exam token breakdown columns (input, cached input, output, reasoning)."""
+    existing = {row[1] for row in cur.execute("PRAGMA table_info(exam_token_usage)").fetchall()}
+    for col in ("prompt_tokens", "cached_prompt_tokens", "completion_tokens", "reasoning_tokens"):
+        if col not in existing:
+            cur.execute(
+                f"ALTER TABLE exam_token_usage ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+            )
+
+
 MIGRATIONS = (
     (1, SCHEMA_STATEMENTS),
     (2, _migration_2_sqlite),
@@ -371,6 +381,7 @@ MIGRATIONS = (
     (12, _migration_12_sqlite),
     (13, _migration_13_sqlite),
     (14, _migration_14_sqlite),
+    (15, _migration_15_sqlite),
 )
 
 _SCHEMA_MIGRATIONS_DDL = (
@@ -439,6 +450,7 @@ class SubmissionStore(Protocol):
     def is_global_paused(self) -> bool: ...
     def set_global_paused(self, paused: bool) -> None: ...
     def get_system_state(self, key: str) -> str | None: ...
+    def set_system_state(self, key: str, value: str) -> None: ...
     def append_audit_entry(self, *, actor: str, action: str, target_type: str, target_id: str,
                            tenant_id: str | None = None, before: dict | None = None,
                            after: dict | None = None, notes: str | None = None) -> int: ...
@@ -476,7 +488,13 @@ class SubmissionStore(Protocol):
                                    limit: int = 100) -> list[dict]: ...
     def cleanup_expired_student_result_tokens(self, now_iso: str) -> int: ...
     def get_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> int: ...
-    def add_exam_token_usage(self, tenant_id: str, exam_id: str, day: str, tokens: int) -> int: ...
+    def add_exam_token_usage(
+        self, tenant_id: str, exam_id: str, day: str, tokens: int, *,
+        prompt_tokens: int = 0, cached_prompt_tokens: int = 0,
+        completion_tokens: int = 0, reasoning_tokens: int = 0,
+    ) -> int: ...
+    def get_exam_token_breakdown(self, tenant_id: str, exam_id: str, day: str | None = None) -> dict: ...
+    def list_exam_token_stats(self, *, tenant_id: str | None = None, exam_id: str | None = None) -> list[dict]: ...
     def get_exam_box_tokens_used_today(self, tenant_id: str, exam_id: str, today: str) -> int: ...
     def reset_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> None: ...
 
@@ -515,6 +533,7 @@ class InMemorySubmissionStore:
         self._dead_letter_seq: int = 0
         self._student_result_tokens: dict[str, dict] = {}
         self._exam_token_usage: dict[tuple[str, str, str], int] = {}
+        self._exam_token_breakdown: dict[tuple[str, str, str], dict[str, int]] = {}
 
     def enqueue(self, submission: Submission) -> bool:
         if submission.submission_id in self._submissions:
@@ -786,9 +805,16 @@ class InMemorySubmissionStore:
         return self._webhook_url.get(tenant_id)
 
     def enqueue_webhook_event(self, tenant_id, payload, now_iso):
-        for e in self._outbox:
-            if e["tenant_id"] == tenant_id and e["delivered_at"] is None and e["attempts"] == 0:
-                return None
+        is_student_event = '"student_exam_completed"' in (payload or "")
+        if not is_student_event:
+            for e in self._outbox:
+                if (
+                    e["tenant_id"] == tenant_id
+                    and e["delivered_at"] is None
+                    and e["attempts"] == 0
+                    and '"student_exam_completed"' not in (e.get("payload") or "")
+                ):
+                    return None
         self._outbox_seq += 1
         e = {"id": self._outbox_seq, "tenant_id": tenant_id, "payload": payload,
              "attempts": 0, "next_attempt_at": now_iso, "delivered_at": None,
@@ -967,6 +993,9 @@ class InMemorySubmissionStore:
     # ------------------------------------------------- Task 6A: admin ----
     def get_system_state(self, key: str) -> str | None:
         return self._system_state.get(key)
+
+    def set_system_state(self, key: str, value: str) -> None:
+        self._system_state[key] = value
 
     def is_global_paused(self) -> bool:
         return self._system_state.get("global_paused", "false").lower() == "true"
@@ -1225,6 +1254,71 @@ class InMemorySubmissionStore:
             "grade": g.model_dump(mode="json") if g is not None else None,
         }
 
+    def get_student_question_grades(
+        self,
+        tenant_id: str,
+        student_id: str,
+        question_ids,
+    ) -> list[tuple[str, str, Grade]]:
+        qset = set(question_ids)
+        if not qset:
+            return []
+        out: list[tuple[str, str, Grade]] = []
+        for sid, sub in self._submissions.items():
+            if self._tenant.get(sid, "default") != tenant_id or sub.student_id != student_id:
+                continue
+            if sub.question_id not in qset:
+                continue
+            g = self._grades.get(sid)
+            if g is None:
+                continue
+            out.append((str(self._graded_at.get(sid, "")), sub.question_id, g))
+        out.sort(key=lambda r: (r[1], r[2].submission_id))
+        return out
+
+    def list_exam_grades(
+        self,
+        tenant_id: str,
+        question_ids,
+        student_id: str | None = None,
+    ) -> list[tuple[str, str, str, Grade]]:
+        """Return (graded_at, student_id, question_id, Grade) without N+1 lookups."""
+        qset = set(question_ids)
+        if not qset:
+            return []
+        out: list[tuple[str, str, str, Grade]] = []
+        for sid, sub in self._submissions.items():
+            if self._tenant.get(sid, "default") != tenant_id:
+                continue
+            if student_id is not None and sub.student_id != student_id:
+                continue
+            if sub.question_id not in qset:
+                continue
+            g = self._grades.get(sid)
+            if g is None:
+                continue
+            out.append((str(self._graded_at.get(sid, "")), sub.student_id, sub.question_id, g))
+        out.sort(key=lambda r: (r[1], r[2], r[3].submission_id))
+        return out
+
+    def list_graded_submissions(
+        self,
+        tenant_id: str,
+        question_id: str,
+        *,
+        limit: int = 200,
+    ) -> list[tuple[Submission, Grade]]:
+        out: list[tuple[Submission, Grade]] = []
+        for sid, sub in self._submissions.items():
+            if self._tenant.get(sid, "default") != tenant_id or sub.question_id != question_id:
+                continue
+            g = self._grades.get(sid)
+            if g is None:
+                continue
+            out.append((sub, g))
+        out.sort(key=lambda pair: pair[0].submission_id)
+        return out[: max(0, int(limit))]
+
     # ------------------------------------------------- Task 8: queue ----
     def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
         if not submission_ids:
@@ -1349,17 +1443,112 @@ class InMemorySubmissionStore:
     def get_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> int:
         return int(self._exam_token_usage.get((tenant_id, exam_id, day), 0))
 
-    def add_exam_token_usage(self, tenant_id: str, exam_id: str, day: str, tokens: int) -> int:
+    def add_exam_token_usage(
+        self, tenant_id: str, exam_id: str, day: str, tokens: int, *,
+        prompt_tokens: int = 0, cached_prompt_tokens: int = 0,
+        completion_tokens: int = 0, reasoning_tokens: int = 0,
+    ) -> int:
         key = (tenant_id, exam_id, day)
         new_total = int(self._exam_token_usage.get(key, 0)) + int(tokens)
         self._exam_token_usage[key] = new_total
+        bd = self._exam_token_breakdown.setdefault(key, {
+            "prompt_tokens": 0,
+            "cached_prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+        })
+        bd["prompt_tokens"] += int(prompt_tokens)
+        bd["cached_prompt_tokens"] += int(cached_prompt_tokens)
+        bd["completion_tokens"] += int(completion_tokens)
+        bd["reasoning_tokens"] += int(reasoning_tokens)
         return new_total
+
+    def get_exam_token_breakdown(self, tenant_id: str, exam_id: str, day: str | None = None) -> dict:
+        total_tokens = 0
+        prompt_tokens = 0
+        cached_prompt_tokens = 0
+        completion_tokens = 0
+        reasoning_tokens = 0
+        for (t, e, d), tok in self._exam_token_usage.items():
+            if t != tenant_id or e != exam_id or (day is not None and d != day):
+                continue
+            total_tokens += int(tok)
+            bd = self._exam_token_breakdown.get((t, e, d), {})
+            prompt_tokens += int(bd.get("prompt_tokens", 0))
+            cached_prompt_tokens += int(bd.get("cached_prompt_tokens", 0))
+            completion_tokens += int(bd.get("completion_tokens", 0))
+            reasoning_tokens += int(bd.get("reasoning_tokens", 0))
+        fresh_input = max(0, prompt_tokens - cached_prompt_tokens)
+        hit_ratio = round(cached_prompt_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
+        return {
+            "tokens_used": total_tokens,
+            "prompt_tokens": prompt_tokens,
+            "cached_prompt_tokens": cached_prompt_tokens,
+            "fresh_input_tokens": fresh_input,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "cache_hit_ratio": hit_ratio,
+        }
+
+    def list_exam_token_stats(self, *, tenant_id: str | None = None, exam_id: str | None = None) -> list[dict]:
+        grouped: dict[tuple[str, str], dict] = {}
+        for (t, e, d), tok in self._exam_token_usage.items():
+            if tenant_id is not None and t != tenant_id:
+                continue
+            if exam_id is not None and e != exam_id:
+                continue
+            g = grouped.setdefault((t, e), {
+                "tenant_id": t,
+                "exam_id": e,
+                "tokens_used": 0,
+                "prompt_tokens": 0,
+                "cached_prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "days": [],
+            })
+            bd = self._exam_token_breakdown.get((t, e, d), {})
+            pt = int(bd.get("prompt_tokens", 0))
+            ct = int(bd.get("cached_prompt_tokens", 0))
+            ot = int(bd.get("completion_tokens", 0))
+            rt = int(bd.get("reasoning_tokens", 0))
+            g["tokens_used"] += int(tok)
+            g["prompt_tokens"] += pt
+            g["cached_prompt_tokens"] += ct
+            g["completion_tokens"] += ot
+            g["reasoning_tokens"] += rt
+            g["days"].append({
+                "day": d,
+                "tokens_used": int(tok),
+                "prompt_tokens": pt,
+                "cached_prompt_tokens": ct,
+                "fresh_input_tokens": max(0, pt - ct),
+                "completion_tokens": ot,
+                "reasoning_tokens": rt,
+            })
+        rows = []
+        for g in grouped.values():
+            pt = g["prompt_tokens"]
+            ct = g["cached_prompt_tokens"]
+            g["fresh_input_tokens"] = max(0, pt - ct)
+            g["cache_hit_ratio"] = round(ct / pt, 4) if pt > 0 else 0.0
+            g["days"].sort(key=lambda r: r["day"], reverse=True)
+            rows.append(g)
+        rows.sort(key=lambda r: (r["tenant_id"], r["exam_id"]))
+        return rows
 
     def get_exam_box_tokens_used_today(self, tenant_id: str, exam_id: str, today: str) -> int:
         return self.get_exam_token_usage(tenant_id, exam_id, today)
 
     def reset_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> None:
-        self._exam_token_usage[(tenant_id, exam_id, day)] = 0
+        key = (tenant_id, exam_id, day)
+        self._exam_token_usage[key] = 0
+        self._exam_token_breakdown[key] = {
+            "prompt_tokens": 0,
+            "cached_prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+        }
 
 # ------------------------------------------------------------- sqlite ----
 
@@ -1804,11 +1993,14 @@ class SqliteStore:
         return row[0] if row else None
 
     def enqueue_webhook_event(self, tenant_id, payload, now_iso):
-        row = self.conn.execute(
-            "SELECT 1 FROM webhook_outbox WHERE tenant_id = ? AND delivered_at IS NULL AND attempts = 0",
-            (tenant_id,)).fetchone()
-        if row is not None:
-            return None
+        is_student_event = '"student_exam_completed"' in (payload or "")
+        if not is_student_event:
+            row = self.conn.execute(
+                "SELECT 1 FROM webhook_outbox WHERE tenant_id = ? AND delivered_at IS NULL AND attempts = 0 "
+                "AND payload NOT LIKE '%\"student_exam_completed\"%'",
+                (tenant_id,)).fetchone()
+            if row is not None:
+                return None
         cur = self.conn.execute(
             "INSERT INTO webhook_outbox (tenant_id, payload, attempts, next_attempt_at, dead) "
             "VALUES (?, ?, 0, ?, 0)", (tenant_id, payload, now_iso))
@@ -2089,6 +2281,15 @@ class SqliteStore:
     def get_system_state(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM system_state WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
+
+    def set_system_state(self, key: str, value: str) -> None:
+        now_iso = _utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO system_state (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (key, value, now_iso),
+        )
+        self.conn.commit()
 
     def is_global_paused(self) -> bool:
         val = self.get_system_state("global_paused")
@@ -2435,6 +2636,114 @@ class SqliteStore:
             "grade": grade_dict,
         }
 
+    def get_student_question_grades(
+        self,
+        tenant_id: str,
+        student_id: str,
+        question_ids,
+    ) -> list[tuple[str, str, Grade]]:
+        qids = list(question_ids)
+        if not qids:
+            return []
+        placeholders = ",".join("?" for _ in qids)
+        rows = self.conn.execute(
+            "SELECT g.graded_at, s.question_id, g.submission_id, g.item_ids, g.score, "
+            "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+            "g.prompt_version, g.rubric_version "
+            "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+            f"WHERE s.tenant_id = ? AND s.student_id = ? AND s.question_id IN ({placeholders}) "
+            "ORDER BY s.question_id, s.submission_id",
+            (tenant_id, student_id, *qids),
+        ).fetchall()
+        out: list[tuple[str, str, Grade]] = []
+        for r in rows:
+            out.append((
+                str(r[0]),
+                r[1],
+                Grade(
+                    submission_id=r[2], item_ids=json.loads(r[3]), score=r[4], max_score=r[5],
+                    reason=r[6], tier=r[7], status=r[8], flags=json.loads(r[9]),
+                    model=r[10], provider=r[11], prompt_version=r[12], rubric_version=r[13],
+                ),
+            ))
+        return out
+
+    def list_exam_grades(
+        self,
+        tenant_id: str,
+        question_ids,
+        student_id: str | None = None,
+    ) -> list[tuple[str, str, str, Grade]]:
+        """Return (graded_at, student_id, question_id, Grade) via a single JOIN."""
+        qids = list(question_ids)
+        if not qids:
+            return []
+        placeholders = ",".join("?" for _ in qids)
+        if student_id is not None:
+            sql = (
+                "SELECT g.graded_at, s.student_id, s.question_id, g.submission_id, g.item_ids, g.score, "
+                "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+                "g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                f"WHERE s.tenant_id = ? AND s.student_id = ? AND s.question_id IN ({placeholders}) "
+                "ORDER BY s.student_id, s.question_id, s.submission_id"
+            )
+            params = (tenant_id, student_id, *qids)
+        else:
+            sql = (
+                "SELECT g.graded_at, s.student_id, s.question_id, g.submission_id, g.item_ids, g.score, "
+                "g.max_score, g.reason, g.tier, g.status, g.flags, g.model, g.provider, "
+                "g.prompt_version, g.rubric_version "
+                "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+                f"WHERE s.tenant_id = ? AND s.question_id IN ({placeholders}) "
+                "ORDER BY s.student_id, s.question_id, s.submission_id"
+            )
+            params = (tenant_id, *qids)
+        rows = self.conn.execute(sql, params).fetchall()
+        out: list[tuple[str, str, str, Grade]] = []
+        for r in rows:
+            out.append((
+                str(r[0]),
+                r[1],
+                r[2],
+                Grade(
+                    submission_id=r[3], item_ids=json.loads(r[4]), score=r[5], max_score=r[6],
+                    reason=r[7], tier=r[8], status=r[9], flags=json.loads(r[10]),
+                    model=r[11], provider=r[12], prompt_version=r[13], rubric_version=r[14],
+                ),
+            ))
+        return out
+
+    def list_graded_submissions(
+        self,
+        tenant_id: str,
+        question_id: str,
+        *,
+        limit: int = 200,
+    ) -> list[tuple[Submission, Grade]]:
+        lim = max(0, int(limit))
+        if lim == 0:
+            return []
+        rows = self.conn.execute(
+            "SELECT s.submission_id, s.student_id, s.question_id, s.answer, "
+            "g.item_ids, g.score, g.max_score, g.reason, g.tier, g.status, "
+            "g.flags, g.model, g.provider, g.prompt_version, g.rubric_version "
+            "FROM submissions s JOIN grades g ON s.submission_id = g.submission_id "
+            "WHERE s.tenant_id = ? AND s.question_id = ? "
+            "ORDER BY s.submission_id LIMIT ?",
+            (tenant_id, question_id, lim),
+        ).fetchall()
+        out: list[tuple[Submission, Grade]] = []
+        for r in rows:
+            sub = Submission(submission_id=r[0], student_id=r[1], question_id=r[2], answer=r[3])
+            g = Grade(
+                submission_id=r[0], item_ids=json.loads(r[4]), score=r[5], max_score=r[6],
+                reason=r[7], tier=r[8], status=r[9], flags=json.loads(r[10]),
+                model=r[11], provider=r[12], prompt_version=r[13], rubric_version=r[14],
+            )
+            out.append((sub, g))
+        return out
+
     # ------------------------------------------------- Task 8: queue ----
     def claim_submissions(self, submission_ids: list[str], worker_id: str, ttl_seconds: int) -> int:
         if not submission_ids:
@@ -2646,18 +2955,111 @@ class SqliteStore:
         ).fetchone()
         return int(row[0]) if row else 0
 
-    def add_exam_token_usage(self, tenant_id: str, exam_id: str, day: str, tokens: int) -> int:
+    def add_exam_token_usage(
+        self, tenant_id: str, exam_id: str, day: str, tokens: int, *,
+        prompt_tokens: int = 0, cached_prompt_tokens: int = 0,
+        completion_tokens: int = 0, reasoning_tokens: int = 0,
+    ) -> int:
         now_iso = _utc_now_iso()
         self.conn.execute(
-            "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "INSERT INTO exam_token_usage "
+            "(tenant_id, exam_id, day, tokens_used, prompt_tokens, cached_prompt_tokens, "
+            "completion_tokens, reasoning_tokens, last_updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(tenant_id, exam_id, day) DO UPDATE SET "
             "tokens_used = exam_token_usage.tokens_used + excluded.tokens_used, "
+            "prompt_tokens = exam_token_usage.prompt_tokens + excluded.prompt_tokens, "
+            "cached_prompt_tokens = exam_token_usage.cached_prompt_tokens + excluded.cached_prompt_tokens, "
+            "completion_tokens = exam_token_usage.completion_tokens + excluded.completion_tokens, "
+            "reasoning_tokens = exam_token_usage.reasoning_tokens + excluded.reasoning_tokens, "
             "last_updated = excluded.last_updated",
-            (tenant_id, exam_id, day, int(tokens), now_iso),
+            (
+                tenant_id, exam_id, day, int(tokens),
+                int(prompt_tokens), int(cached_prompt_tokens),
+                int(completion_tokens), int(reasoning_tokens),
+                now_iso,
+            ),
         )
         self.conn.commit()
         return self.get_exam_token_usage(tenant_id, exam_id, day)
+
+    def get_exam_token_breakdown(self, tenant_id: str, exam_id: str, day: str | None = None) -> dict:
+        if day is not None:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(prompt_tokens), 0), "
+                "COALESCE(SUM(cached_prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
+                "COALESCE(SUM(reasoning_tokens), 0) "
+                "FROM exam_token_usage WHERE tenant_id = ? AND exam_id = ? AND day = ?",
+                (tenant_id, exam_id, day),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(prompt_tokens), 0), "
+                "COALESCE(SUM(cached_prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
+                "COALESCE(SUM(reasoning_tokens), 0) "
+                "FROM exam_token_usage WHERE tenant_id = ? AND exam_id = ?",
+                (tenant_id, exam_id),
+            ).fetchone()
+        total_tokens, pt, ct, ot, rt = (int(x) for x in row)
+        return {
+            "tokens_used": total_tokens,
+            "prompt_tokens": pt,
+            "cached_prompt_tokens": ct,
+            "fresh_input_tokens": max(0, pt - ct),
+            "completion_tokens": ot,
+            "reasoning_tokens": rt,
+            "cache_hit_ratio": round(ct / pt, 4) if pt > 0 else 0.0,
+        }
+
+    def list_exam_token_stats(self, *, tenant_id: str | None = None, exam_id: str | None = None) -> list[dict]:
+        sql = (
+            "SELECT tenant_id, exam_id, day, tokens_used, prompt_tokens, "
+            "cached_prompt_tokens, completion_tokens, reasoning_tokens "
+            "FROM exam_token_usage WHERE 1=1"
+        )
+        params: list = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if exam_id is not None:
+            sql += " AND exam_id = ?"
+            params.append(exam_id)
+        sql += " ORDER BY tenant_id, exam_id, day DESC"
+        rows = self.conn.execute(sql, params).fetchall()
+        grouped: dict[tuple[str, str], dict] = {}
+        for t, e, d, tok, pt, ct, ot, rt in rows:
+            g = grouped.setdefault((t, e), {
+                "tenant_id": t,
+                "exam_id": e,
+                "tokens_used": 0,
+                "prompt_tokens": 0,
+                "cached_prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "days": [],
+            })
+            tok, pt, ct, ot, rt = int(tok), int(pt), int(ct), int(ot), int(rt)
+            g["tokens_used"] += tok
+            g["prompt_tokens"] += pt
+            g["cached_prompt_tokens"] += ct
+            g["completion_tokens"] += ot
+            g["reasoning_tokens"] += rt
+            g["days"].append({
+                "day": d,
+                "tokens_used": tok,
+                "prompt_tokens": pt,
+                "cached_prompt_tokens": ct,
+                "fresh_input_tokens": max(0, pt - ct),
+                "completion_tokens": ot,
+                "reasoning_tokens": rt,
+            })
+        result = []
+        for g in grouped.values():
+            pt, ct = g["prompt_tokens"], g["cached_prompt_tokens"]
+            g["fresh_input_tokens"] = max(0, pt - ct)
+            g["cache_hit_ratio"] = round(ct / pt, 4) if pt > 0 else 0.0
+            result.append(g)
+        return result
 
     def get_exam_box_tokens_used_today(self, tenant_id: str, exam_id: str, today: str) -> int:
         return self.get_exam_token_usage(tenant_id, exam_id, today)
@@ -2665,10 +3067,13 @@ class SqliteStore:
     def reset_exam_token_usage(self, tenant_id: str, exam_id: str, day: str) -> None:
         now_iso = _utc_now_iso()
         self.conn.execute(
-            "INSERT INTO exam_token_usage (tenant_id, exam_id, day, tokens_used, last_updated) "
-            "VALUES (?, ?, ?, 0, ?) "
+            "INSERT INTO exam_token_usage "
+            "(tenant_id, exam_id, day, tokens_used, prompt_tokens, cached_prompt_tokens, "
+            "completion_tokens, reasoning_tokens, last_updated) "
+            "VALUES (?, ?, ?, 0, 0, 0, 0, 0, ?) "
             "ON CONFLICT(tenant_id, exam_id, day) DO UPDATE SET "
-            "tokens_used = 0, last_updated = excluded.last_updated",
+            "tokens_used = 0, prompt_tokens = 0, cached_prompt_tokens = 0, "
+            "completion_tokens = 0, reasoning_tokens = 0, last_updated = excluded.last_updated",
             (tenant_id, exam_id, day, now_iso),
         )
         self.conn.commit()

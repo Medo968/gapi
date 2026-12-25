@@ -21,13 +21,21 @@ import logging
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from .cache import CacheStore
 from .config import ConfigError, Settings
+from .crypto import decrypt_secret
+from .teachers import (
+    find_essay_spec,
+    find_objective_spec,
+    grade_accepted_answer,
+    grade_objective_question,
+    maybe_enqueue_student_exam_webhook,
+)
 from .llm import (
     LLMClient,
     LLMError,
@@ -215,6 +223,25 @@ def run_once(
     pass_state = PassState()
     all_transient: list = []
     sub_meta: dict[str, tuple[str, str | None]] = {}
+    graded_students: set[tuple[str, str, str]] = set()
+
+    effective_settings = settings
+    if effective_settings is not None and hasattr(store, "get_system_state"):
+        raw_or = store.get_system_state("openrouter_api_key") or ""
+        raw_gg = store.get_system_state("google_ai_studio_api_key") or ""
+        raw_ds = store.get_system_state("deepseek_api_key") or ""
+        dec_or = decrypt_secret(raw_or)
+        dec_gg = decrypt_secret(raw_gg)
+        dec_ds = decrypt_secret(raw_ds)
+        updates = {}
+        if dec_or:
+            updates["openrouter_key"] = dec_or
+        if dec_gg:
+            updates["google_ai_studio_key"] = dec_gg
+        if dec_ds:
+            updates["deepseek_api_key"] = dec_ds
+        if updates:
+            effective_settings = replace(effective_settings, **updates)
 
     n_questions = 0
     n_pending = 0
@@ -226,8 +253,25 @@ def run_once(
     def _make_pipe(q: Question, cli: LLMClient, *, q_model, q_provider, q_breaker, eb, budget_eb, today: str) -> Pipeline:
         q_tenant = getattr(q, "tenant_id", "default")
         usage_hook = None
+        usage_detail_hook = None
         if hasattr(store, "add_exam_token_usage"):
-            usage_hook = lambda tokens, _t=q_tenant, _e=q.exam_id, _d=today: store.add_exam_token_usage(_t, _e, _d, tokens)
+            def _record_detail(usage, _t=q_tenant, _e=q.exam_id, _d=today):
+                total = int(getattr(usage, "total_tokens", 0) or 0)
+                pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                ct = int(getattr(usage, "cached_prompt_tokens", 0) or 0)
+                ot = int(getattr(usage, "completion_tokens", 0) or 0)
+                rt = int(getattr(usage, "reasoning_tokens", 0) or 0)
+                if total == 0:
+                    total = pt + ot + rt
+                if total > 0 or pt > 0 or ct > 0 or ot > 0 or rt > 0:
+                    store.add_exam_token_usage(
+                        _t, _e, _d, total,
+                        prompt_tokens=pt,
+                        cached_prompt_tokens=ct,
+                        completion_tokens=ot,
+                        reasoning_tokens=rt,
+                    )
+            usage_detail_hook = _record_detail
         budget_check = None
         if budget_eb is not None and budget_eb.daily_token_budget > 0 and hasattr(store, "get_exam_token_usage"):
             cap = budget_eb.daily_token_budget
@@ -246,6 +290,7 @@ def run_once(
             budget=budget,
             pause_check=pause_check,
             usage_hook=usage_hook,
+            usage_detail_hook=usage_detail_hook,
             budget_check=budget_check,
         )
 
@@ -319,6 +364,11 @@ def run_once(
         )
         paused_exam_boxes.add((budget_eb.tenant_id, budget_eb.exam_id))
 
+    dyn_provider = store.get_system_state("default_provider") if hasattr(store, "get_system_state") else None
+    dyn_model = store.get_system_state("default_model") if hasattr(store, "get_system_state") else None
+    pass_default_provider = dyn_provider or provider
+    pass_default_model = dyn_model or model
+
     for qid in sorted(questions):
         question = questions[qid]
         q_tenant = getattr(question, "tenant_id", "default")
@@ -341,13 +391,17 @@ def run_once(
             if used_today >= budget_eb.daily_token_budget:
                 _auto_pause_exam(budget_eb, used_today)
                 continue
-        q_model = eb.model_slug if eb is not None else model
-        q_provider = eb.provider_primary if eb is not None else provider
+        default_provider = pass_default_provider
+        default_model = pass_default_model
+        q_model = eb.model_slug if eb is not None else default_model
+        q_provider = eb.provider_primary if eb is not None else default_provider
         q_breaker = eb.consecutive_errors_before_failover if eb is not None else breaker_fails
         failed_over = False
         client = None
         after_id = 0
         exam_budget_hit = False
+        obj_spec = find_objective_spec(store, q_tenant, question.exam_id, qid)
+        essay_spec = None if obj_spec is not None else find_essay_spec(store, q_tenant, question.exam_id, qid)
         while not exam_budget_hit:
             if pause_check is not None and pause_check():
                 if not pause_logged:
@@ -372,13 +426,6 @@ def run_once(
                     if not page:
                         continue
                 claimed_ids = [sub.submission_id for _, sub in page]
-            if client is None:
-                if eb is not None:
-                    client = build_client(settings, provider=eb.provider_primary,
-                                          model=eb.model_slug, gate=gate)
-                else:
-                    client = client_factory(question)
-                n_questions += 1
             subs = [sub for _, sub in page]
             for sub in subs:
                 sub_meta[sub.submission_id] = (
@@ -387,6 +434,58 @@ def run_once(
                 )
             n_pending += len(subs)
 
+            if obj_spec is not None:
+                n_questions += 1
+                try:
+                    for sub in subs:
+                        g = grade_objective_question(
+                            obj_spec,
+                            submission_id=sub.submission_id,
+                            answer=sub.answer,
+                            rubric_version=question.rubric_version,
+                        )
+                        buffer.add(g)
+                        graded_students.add((q_tenant, question.exam_id, sub.student_id))
+                finally:
+                    _flush_buffer(buffer, store)
+                    if claimed_ids and hasattr(store, "release_claims"):
+                        store.release_claims(claimed_ids, active_worker_id)
+                continue
+
+            if essay_spec is not None and essay_spec.accepted_answers:
+                unmatched = []
+                for sub in subs:
+                    g = grade_accepted_answer(
+                        essay_spec,
+                        submission_id=sub.submission_id,
+                        answer=sub.answer,
+                        rubric_version=question.rubric_version,
+                    )
+                    if g is not None:
+                        buffer.add(g)
+                        graded_students.add((q_tenant, question.exam_id, sub.student_id))
+                    else:
+                        unmatched.append(sub)
+                if not unmatched:
+                    n_questions += 1
+                    _flush_buffer(buffer, store)
+                    if claimed_ids and hasattr(store, "release_claims"):
+                        store.release_claims(claimed_ids, active_worker_id)
+                    continue
+                subs = unmatched
+
+            if client is None:
+                if eb is not None:
+                    client = build_client(effective_settings, provider=eb.provider_primary,
+                                          model=eb.model_slug, gate=gate)
+                elif effective_settings is not None and (dyn_provider or dyn_model):
+                    client = build_client(effective_settings, provider=default_provider,
+                                          model=default_model, gate=gate)
+                else:
+                    client = client_factory(question)
+                n_questions += 1
+
+            student_by_sub = {sub.submission_id: sub.student_id for sub in subs}
             transient: list = []
             handled_ids: set[str] = set()
 
@@ -396,6 +495,9 @@ def run_once(
                     transient.append(grade)
                 else:
                     buffer.add(grade)
+                    sid = student_by_sub.get(grade.submission_id)
+                    if sid:
+                        graded_students.add((q_tenant, question.exam_id, sid))
 
             remaining = subs
             try:
@@ -413,9 +515,6 @@ def run_once(
                         hf = pipe.hash_forms_by_submission()
                         if hf and hasattr(store, "set_submission_hash_forms"):
                             store.set_submission_hash_forms(hf)
-                        hf = pipe.hash_forms_by_submission()
-                        if hf and hasattr(store, "set_submission_hash_forms"):
-                            store.set_submission_hash_forms(hf)
                     except ExamBudgetExceeded:
                         _flush_buffer(buffer, store)
                         used_today = (
@@ -429,15 +528,15 @@ def run_once(
                     except ProviderUnavailable as exc:
                         _flush_buffer(buffer, store)
                         fb = None
-                        if settings is not None and not failed_over:
+                        if effective_settings is not None and not failed_over:
                             if eb is not None and eb.provider_fallback:
                                 fb = (eb.provider_fallback,
                                       eb.model_slug_fallback or eb.model_slug)
-                            elif settings.provider_fallback:
-                                fb = (settings.provider_fallback, settings.model)
+                            elif effective_settings.provider_fallback:
+                                fb = (effective_settings.provider_fallback, effective_settings.model)
                         if fb is not None:
                             fb_provider, fb_model = fb
-                            client = build_client(settings, provider=fb_provider,
+                            client = build_client(effective_settings, provider=fb_provider,
                                                   model=fb_model, gate=gate)
                             q_model, q_provider = fb_model, fb_provider
                             failed_over = True
@@ -503,6 +602,11 @@ def run_once(
             logger.warning("worker: %d transient grades with no success; treating as outage", len(all_transient))
             return RunStats(questions=n_questions, pending=n_pending,
                             graded=buffer.total, outage=True)
+
+    for tid, eid, sid in sorted(graded_students):
+        if tid in paused:
+            continue
+        maybe_enqueue_student_exam_webhook(store, tid, eid, sid)
 
     # J6: only on an idle pass (no work for known questions) check for unknown
     # question ids via a cheap distinct-id query + per-id COUNT(*), instead of
@@ -613,6 +717,8 @@ def main(argv=None, env=None) -> int:
                         help="load questions from the submission store instead of files")
     parser.add_argument("--once", action="store_true",
                         help="run one grading pass then exit (default: loop)")
+    parser.add_argument("--multi-worker", action="store_true",
+                        help="skip single-worker lock and rely on claim_submissions for horizontal scaling")
     parser.add_argument("--log-level", default="INFO",
                         help="logging level name (default INFO)")
     args = parser.parse_args(argv)
@@ -669,10 +775,16 @@ def main(argv=None, env=None) -> int:
             store.close()
             return 2
     try:
-        acquire = getattr(store, "try_acquire_worker_lock", None)
-        if acquire is not None and not acquire():
-            print("LOCK: another worker is running", file=sys.stderr)
-            return 6
+        multi_worker = args.multi_worker or (env or os.environ).get(
+            "GAPI_MULTI_WORKER", ""
+        ).strip().lower() in ("1", "true", "yes")
+        if not multi_worker:
+            acquire = getattr(store, "try_acquire_worker_lock", None)
+            if acquire is not None and not acquire():
+                print("LOCK: another worker is running", file=sys.stderr)
+                return 6
+        else:
+            logger.info("worker: multi-worker mode enabled (skipping single-worker lock)")
         loop(
             store, questions, lambda _question: client,
             model=settings.model, provider=settings.provider,

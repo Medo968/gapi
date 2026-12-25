@@ -1,0 +1,28 @@
+# Caddyfile for GAPISP on Oracle Cloud (automatic HTTPS via Let's Encrypt).
+# Replace api.your-domain.com with your real DNS domain pointing to this VM.
+# Ports 80 and 443 must be open in your OCI Security List / NSG.
+
+api.your-domain.com {
+    encode gzip zstd
+
+    request_body {
+        max_size 10MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy api:8000 {
+        health_uri /healthz
+        health_interval 15s
+        health_timeout 5s
+        transport http {
+            keepalive 120s
+        }
+    }
+}
