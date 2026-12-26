@@ -474,6 +474,50 @@
       </div>
     </section>
 
+    <section class="card" id="concurrencySection">
+      <div class="section-head">
+        <div>
+          <h2>Concurrency Cap &amp; Teacher Priority (Max 2400)</h2>
+          <div class="subtitle">Prevents 429s by capping total concurrent slots across all teachers and finishing higher-priority teachers first.</div>
+        </div>
+        <button class="small secondary" id="refreshConcurrencyBtn">Refresh</button>
+      </div>
+      <div class="form-row" style="margin: 12px 0;">
+        <div class="field">
+          <label>Max Total Concurrency (1–2400)</label>
+          <input id="maxTotalConcurrency" type="number" min="1" max="2400" value="2400" />
+        </div>
+        <div class="field">
+          <label>Split Mode</label>
+          <select id="concurrencyMode">
+            <option value="strict_priority">Strict Priority (finish highest first)</option>
+            <option value="weighted">Weighted (proportional share)</option>
+          </select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;">
+          <button id="saveConcurrencyBtn">Save Cap</button>
+        </div>
+      </div>
+      <div id="concurrencyStatus" class="status"></div>
+      <div class="table-wrap" style="margin-top: 10px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Teacher</th>
+              <th>Tenant</th>
+              <th>Priority Index (-1 = ALL 2400)</th>
+              <th>Pending</th>
+              <th>Allocated Slots</th>
+              <th>Save</th>
+            </tr>
+          </thead>
+          <tbody id="concurrencyTableBody">
+            <tr><td colspan="6" class="muted">No teachers loaded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card" id="tenantsSection">
       <div class="section-head">
         <div>
@@ -737,6 +781,7 @@ if answer includes A : 1
       if (!isAdmin) return;
 
       loadTenants();
+      loadConcurrency();
       const [llm, stats, pause, qh, ph, tch] = await Promise.all([
         api("/admin/llm-settings"),
         api("/admin/token-stats"),
@@ -1579,7 +1624,69 @@ if answer includes A : 1
   if ($("opsTabAudit")) $("opsTabAudit").onclick = () => loadOpsTab("audit");
   if ($("opsTabOverrides")) $("opsTabOverrides").onclick = () => loadOpsTab("overrides");
 
-  if ($("authToken").value.trim()) { loadAll(); loadTenants(); }
+  // ---- Concurrency Cap (Max 2400) & Teacher Priority ----
+  async function loadConcurrency() {
+    const tbody = $("concurrencyTableBody");
+    if (!tbody) return;
+    try {
+      const plan = await api("/admin/concurrency");
+      if ($("maxTotalConcurrency")) $("maxTotalConcurrency").value = plan.max_total_concurrency;
+      if ($("concurrencyMode")) $("concurrencyMode").value = plan.mode;
+      const rows = plan.teachers || [];
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="muted">No teachers yet. Add teachers to assign priority indexes.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((t) => `
+        <tr>
+          <td><strong>${esc(t.name)}</strong><div class="muted mono">${esc(t.teacher_id)}</div></td>
+          <td class="mono">${esc(t.tenant_id)}</td>
+          <td><input type="number" min="-1" max="10000" value="${Number(t.priority)}" id="prio_${esc(t.teacher_id)}" style="width:100px;" />${Number(t.priority) === -1 ? ' <span class="badge ok">ALL 2400</span>' : ''}</td>
+          <td>${Number(t.pending || 0)}</td>
+          <td><strong>${Number(t.allocated || 0)}</strong></td>
+          <td><button class="small secondary" onclick="saveTeacherPriority('${esc(t.teacher_id)}')">Save</button></td>
+        </tr>`).join("");
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">Failed to load concurrency plan: ${esc(err.message)}</td></tr>`;
+    }
+  }
+
+  window.saveTeacherPriority = async (teacherId) => {
+    const input = $(`prio_${teacherId}`);
+    if (!input) return;
+    try {
+      await api(`/admin/teachers/${encodeURIComponent(teacherId)}/priority`, {
+        method: "PUT",
+        body: JSON.stringify({ priority: Number(input.value) }),
+      });
+      $("concurrencyStatus").className = "status ok";
+      $("concurrencyStatus").textContent = `Updated priority for ${teacherId} to ${Number(input.value)}.`;
+      loadConcurrency();
+    } catch (err) {
+      $("concurrencyStatus").className = "status err";
+      $("concurrencyStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("refreshConcurrencyBtn")) $("refreshConcurrencyBtn").onclick = () => loadConcurrency();
+  if ($("saveConcurrencyBtn")) $("saveConcurrencyBtn").onclick = async () => {
+    try {
+      const max_total_concurrency = Number($("maxTotalConcurrency").value);
+      const mode = $("concurrencyMode").value;
+      const res = await api("/admin/concurrency", {
+        method: "PUT",
+        body: JSON.stringify({ max_total_concurrency, mode }),
+      });
+      $("concurrencyStatus").className = "status ok";
+      $("concurrencyStatus").textContent = `Saved: max ${res.max_total_concurrency} total slots (${res.mode}).`;
+      loadConcurrency();
+    } catch (err) {
+      $("concurrencyStatus").className = "status err";
+      $("concurrencyStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("authToken").value.trim()) { loadAll(); loadTenants(); loadConcurrency(); }
 </script>
 </body>
 </html>

@@ -116,6 +116,7 @@ class Pipeline:
 
         self.calls = 0
         self.retry_calls = 0
+        self.flagged_batches: list[dict] = []
         self._grades: dict[str, Grade] = {}
         self._key_of: dict[str, str] = {}
         self._hash_of: dict[str, str] = {}
@@ -328,6 +329,36 @@ class Pipeline:
         parsed = parse_reply(reply.text, self.question, len(items))
         tier = 2  # C4: LLM graded is tier 2; the "retried" flag marks retries
 
+        in_count = len(items)
+        out_count = len(parsed.items)
+        incomplete = (in_count != out_count) or bool(parsed.dirty) or bool(parsed.invalid_indices)
+        if incomplete:
+            missing_indices = sorted(i for i in range(1, in_count + 1) if i not in parsed.items)
+            action = "requeued" if (parsed.retry and attempt == 1) else ("review" if parsed.retry else "flagged")
+            flag_entry = {
+                "exam_id": getattr(self.exam_box, "exam_id", None) if self.exam_box is not None else None,
+                "question_id": self.question.question_id,
+                "expected_count": in_count,
+                "received_count": out_count,
+                "missing_indices": missing_indices,
+                "invalid_indices": sorted(parsed.invalid_indices),
+                "dirty": bool(parsed.dirty),
+                "attempt": attempt,
+                "action": action,
+            }
+            self.flagged_batches.append(flag_entry)
+            cb = getattr(self, "on_flagged_batch", None)
+            if cb is not None:
+                try:
+                    cb(flag_entry)
+                except Exception:
+                    logger.warning("on_flagged_batch callback failed", exc_info=True)
+            logger.warning(
+                "incomplete batch flagged: q=%s in=%d out=%d missing=%s invalid=%s dirty=%s attempt=%d action=%s",
+                self.question.question_id, in_count, out_count, missing_indices,
+                sorted(parsed.invalid_indices), bool(parsed.dirty), attempt, action,
+            )
+
         for index, (key, grader, hash_form) in enumerate(items, start=1):
             if index not in parsed.items:
                 continue
@@ -353,7 +384,7 @@ class Pipeline:
         for key, grader, _ in retry_items:
             results[key] = self._grade_from_items(
                 "PENDING", grader, (), tier=3, reply=reply,
-                validation_failed=True, extra_flags=("retry_exhausted",),
+                validation_failed=True, extra_flags=("retry_exhausted", "incomplete_batch"),
             )
 
     def _run_batch(self, items: list[tuple[str, str, str]], results: dict[str, Grade], attempt: int) -> None:

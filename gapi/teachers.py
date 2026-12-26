@@ -117,6 +117,16 @@ class EssayQuestionSpec(BaseModel):
 QuestionSpec = McqQuestionSpec | BoolQuestionSpec | EssayQuestionSpec
 
 
+class TeacherPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    batch_size: int | None = Field(default=None, ge=1, le=50)
+    provider: str | None = None
+    model: str | None = None
+    use_peak_time: bool = True
+    enabled: bool = True
+
+
 class ExamDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -125,8 +135,11 @@ class ExamDefinition(BaseModel):
     tenant_id: str = Field(default="default", min_length=1)
     teacher_id: str | None = None
     created_by_role: Literal["admin", "teacher"] = "admin"
+    enabled: bool = True
+    use_peak_time: bool | None = None
     provider: str | None = None
     model: str | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=50)
     questions: list[QuestionSpec] = Field(default_factory=list)
     created_at: str = Field(default_factory=_now_iso)
     updated_at: str = Field(default_factory=_now_iso)
@@ -146,8 +159,11 @@ class ExamDefinition(BaseModel):
             "tenant_id": self.tenant_id,
             "teacher_id": self.teacher_id,
             "created_by_role": self.created_by_role,
+            "enabled": self.enabled,
+            "use_peak_time": self.use_peak_time,
             "provider": self.provider,
             "model": self.model,
+            "batch_size": self.batch_size,
             "question_count": len(self.questions),
             "counts": counts,
             "total_score": round(total_score, 4),
@@ -180,20 +196,60 @@ def _write_json(store, key: str, value: Any) -> None:
 # --------------------------------------------------------- Teacher CRUD -----
 
 def _public_teacher(rec: dict[str, Any]) -> dict[str, Any]:
+    raw_prefs = rec.get("preferences") or {}
+    try:
+        prefs = TeacherPreferences.model_validate(raw_prefs).model_dump(mode="json")
+    except Exception:
+        prefs = TeacherPreferences().model_dump(mode="json")
     return {
         "teacher_id": rec["teacher_id"],
         "name": rec["name"],
         "tenant_id": rec["tenant_id"],
         "active": bool(rec.get("active", True)),
+        "priority": int(rec.get("priority", 100)),
+        "preferences": prefs,
         "created_at": rec.get("created_at"),
     }
+
+
+DEFAULT_TEACHER_PRIORITY = 100
+
+
+def _teacher_sort_key(rec: dict[str, Any]) -> tuple[int, int, str]:
+    p = int(rec.get("priority", DEFAULT_TEACHER_PRIORITY))
+    if p == -1:
+        return (0, 0, rec["teacher_id"])
+    return (1, -p, rec["teacher_id"])
 
 
 def list_teachers(store) -> list[dict[str, Any]]:
     data = _read_json(store, TEACHERS_STATE_KEY, {})
     items = [_public_teacher(rec) for rec in data.values()]
-    items.sort(key=lambda r: r["teacher_id"])
+    items.sort(key=_teacher_sort_key)
     return items
+
+
+def teacher_priority_map(store) -> dict[str, int]:
+    """Return {tenant_id: highest priority among active teachers in that tenant}.
+
+    Priority ``-1`` is the special exclusive highest priority (takes up to all 2400 slots).
+    """
+    data = _read_json(store, TEACHERS_STATE_KEY, {})
+    out: dict[str, int] = {}
+    for rec in data.values():
+        if not rec.get("active", True):
+            continue
+        ten = rec.get("tenant_id") or rec.get("teacher_id")
+        if not ten:
+            continue
+        prio = int(rec.get("priority", DEFAULT_TEACHER_PRIORITY))
+        if ten not in out:
+            out[ten] = prio
+        elif out[ten] == -1:
+            continue
+        elif prio == -1 or prio > out[ten]:
+            out[ten] = prio
+    return out
 
 
 def get_teacher(store, teacher_id: str) -> dict[str, Any] | None:
@@ -222,6 +278,7 @@ def create_teacher(
     name: str,
     teacher_id: str | None = None,
     tenant_id: str | None = None,
+    priority: int = DEFAULT_TEACHER_PRIORITY,
 ) -> tuple[dict[str, Any], str]:
     clean_name = name.strip()
     if not clean_name:
@@ -229,6 +286,9 @@ def create_teacher(
     tid = (teacher_id or "").strip() or _slugify(clean_name, prefix="teacher")
     if not _ID_RE.match(tid):
         raise ValueError("teacher_id must match [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+    prio = int(priority)
+    if prio != -1 and not 0 <= prio <= 10000:
+        raise ValueError("priority must be -1 (exclusive highest) or between 0 and 10000")
     data = _read_json(store, TEACHERS_STATE_KEY, {})
     if tid in data:
         raise ValueError(f"teacher_id {tid!r} already exists")
@@ -240,11 +300,83 @@ def create_teacher(
         "tenant_id": ten,
         "token_hash": hash_teacher_token(raw_token),
         "active": True,
+        "priority": prio,
         "created_at": _now_iso(),
     }
     data[tid] = rec
     _write_json(store, TEACHERS_STATE_KEY, data)
     return _public_teacher(rec), raw_token
+
+
+def set_teacher_priority(store, teacher_id: str, priority: int) -> dict[str, Any] | None:
+    prio = int(priority)
+    if prio != -1 and not 0 <= prio <= 10000:
+        raise ValueError("priority must be -1 (exclusive highest) or between 0 and 10000")
+    data = _read_json(store, TEACHERS_STATE_KEY, {})
+    rec = data.get(teacher_id)
+    if rec is None:
+        return None
+    rec["priority"] = prio
+    data[teacher_id] = rec
+    _write_json(store, TEACHERS_STATE_KEY, data)
+    return _public_teacher(rec)
+
+
+def get_teacher_preferences(store, teacher_id: str) -> dict[str, Any] | None:
+    data = _read_json(store, TEACHERS_STATE_KEY, {})
+    rec = data.get(teacher_id)
+    if rec is None:
+        return None
+    raw_prefs = rec.get("preferences") or {}
+    try:
+        return TeacherPreferences.model_validate(raw_prefs).model_dump(mode="json")
+    except Exception:
+        return TeacherPreferences().model_dump(mode="json")
+
+
+def set_teacher_preferences(
+    store,
+    teacher_id: str,
+    updates: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Merge and persist default exam preferences on a teacher record."""
+    data = _read_json(store, TEACHERS_STATE_KEY, {})
+    rec = data.get(teacher_id)
+    if rec is None:
+        return None
+    current = rec.get("preferences") or {}
+    merged = dict(current)
+    for k in ("batch_size", "provider", "model", "use_peak_time", "enabled"):
+        if k in updates:
+            val = updates[k]
+            if k in ("provider", "model") and isinstance(val, str):
+                val = val.strip() or None
+            merged[k] = val
+    prefs = TeacherPreferences.model_validate(merged)
+    rec["preferences"] = prefs.model_dump(mode="json")
+    data[teacher_id] = rec
+    _write_json(store, TEACHERS_STATE_KEY, data)
+    return _public_teacher(rec)
+
+
+def resolve_exam_effective_settings(
+    store,
+    exam: ExamDefinition,
+) -> dict[str, Any]:
+    """Resolve effective settings for an exam, falling back to teacher preferences."""
+    prefs = (
+        get_teacher_preferences(store, exam.teacher_id)
+        if exam.teacher_id
+        else None
+    ) or TeacherPreferences().model_dump(mode="json")
+    return {
+        "enabled": bool(exam.enabled),
+        "use_peak_time": prefs["use_peak_time"] if exam.use_peak_time is None else bool(exam.use_peak_time),
+        "batch_size": exam.batch_size if exam.batch_size is not None else prefs["batch_size"],
+        "provider": exam.provider or prefs["provider"],
+        "model": exam.model or prefs["model"],
+        "teacher_preferences": prefs,
+    }
 
 
 def rotate_teacher_token(store, teacher_id: str) -> tuple[dict[str, Any], str] | None:
@@ -311,6 +443,78 @@ def save_exam_definition(store, exam: ExamDefinition) -> dict[str, Any]:
     data[key] = updated.model_dump(mode="json")
     _write_json(store, EXAMS_STATE_KEY, data)
     return updated.summary()
+
+
+def set_exam_batch_size(
+    store,
+    tenant_id: str,
+    exam_id: str,
+    batch_size: int | None,
+) -> dict[str, Any] | None:
+    """Update per-exam batch_size (1..50, or None for worker default) and sync ExamBoxConfig."""
+    if batch_size is not None:
+        bs = int(batch_size)
+        if not 1 <= bs <= 50:
+            raise ValueError("batch_size must be between 1 and 50 (or None for default)")
+    else:
+        bs = None
+    existing = get_exam_definition(store, tenant_id, exam_id)
+    if existing is None:
+        return None
+    updated = existing.model_copy(update={"batch_size": bs})
+    saved = save_exam_definition(store, updated)
+    if hasattr(store, "get_exam_box") and hasattr(store, "upsert_exam_box"):
+        eb = store.get_exam_box(tenant_id, exam_id)
+        if eb is not None and bs is not None:
+            store.upsert_exam_box(eb.model_copy(update={"batch_size": bs}))
+    return saved
+
+
+def set_exam_settings(
+    store,
+    tenant_id: str,
+    exam_id: str,
+    updates: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Update per-exam settings (enabled, use_peak_time, batch_size, provider, model)."""
+    existing = get_exam_definition(store, tenant_id, exam_id)
+    if existing is None:
+        return None
+    patch: dict[str, Any] = {}
+    if "enabled" in updates and updates["enabled"] is not None:
+        patch["enabled"] = bool(updates["enabled"])
+    if "use_peak_time" in updates:
+        patch["use_peak_time"] = None if updates["use_peak_time"] is None else bool(updates["use_peak_time"])
+    if "batch_size" in updates:
+        bs = updates["batch_size"]
+        if bs is not None:
+            bs = int(bs)
+            if not 1 <= bs <= 50:
+                raise ValueError("batch_size must be between 1 and 50 (or None for default)")
+        patch["batch_size"] = bs
+    if "provider" in updates:
+        val = updates["provider"]
+        patch["provider"] = val.strip() or None if isinstance(val, str) else None
+    if "model" in updates:
+        val = updates["model"]
+        patch["model"] = val.strip() or None if isinstance(val, str) else None
+    updated = existing.model_copy(update=patch)
+    saved = save_exam_definition(store, updated)
+    if hasattr(store, "get_exam_box") and hasattr(store, "upsert_exam_box"):
+        eb = store.get_exam_box(tenant_id, exam_id)
+        if eb is not None:
+            eb_patch: dict[str, Any] = {}
+            if "batch_size" in patch and patch["batch_size"] is not None:
+                eb_patch["batch_size"] = patch["batch_size"]
+            if "provider" in patch and patch["provider"]:
+                eb_patch["provider_primary"] = patch["provider"]
+            if "model" in patch and patch["model"]:
+                eb_patch["model_slug"] = patch["model"]
+            if "enabled" in patch:
+                eb_patch["is_paused"] = not patch["enabled"]
+            if eb_patch:
+                store.upsert_exam_box(eb.model_copy(update=eb_patch))
+    return saved
 
 
 def delete_exam_definition(store, tenant_id: str, exam_id: str) -> bool:

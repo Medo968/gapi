@@ -37,10 +37,15 @@ from ..teachers import (
     find_teacher_by_token,
     get_exam_definition,
     get_teacher,
+    get_teacher_preferences,
     list_exam_definitions,
     list_teachers,
+    resolve_exam_effective_settings,
     rotate_teacher_token,
     save_exam_definition,
+    set_exam_batch_size,
+    set_exam_settings,
+    set_teacher_preferences,
     sync_exam_to_questions,
 )
 
@@ -120,6 +125,25 @@ class SetTenantPauseRequest(BaseModel):
     paused: bool
 
 
+class SetTeacherPriorityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    priority: int = Field(ge=-1, le=10000)
+
+
+class ConcurrencySettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_total_concurrency: int | None = Field(default=None, ge=1, le=2400)
+    mode: Literal["strict_priority", "weighted"] | None = None
+
+
+class SetExamBatchSizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    batch_size: int | None = Field(default=None, ge=1, le=50)
+
+
 def _mask_key(key: str | None) -> str | None:
     if not key:
         return None
@@ -136,6 +160,33 @@ class CreateTeacherRequest(BaseModel):
     tenant_id: str | None = None
 
 
+class TeacherPreferencesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    batch_size: int | None = Field(default=None, ge=1, le=50)
+    provider: str | None = None
+    model: str | None = None
+    use_peak_time: bool | None = None
+    enabled: bool | None = None
+
+
+class UpdateExamSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    use_peak_time: bool | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=50)
+    provider: str | None = None
+    model: str | None = None
+
+
+class ToggleExamRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field: Literal["enabled", "use_peak_time"] = "enabled"
+    value: bool | None = None
+
+
 class CreateExamRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -143,6 +194,9 @@ class CreateExamRequest(BaseModel):
     title: str = Field(min_length=1)
     tenant_id: str | None = None
     teacher_id: str | None = None
+    enabled: bool | None = None
+    use_peak_time: bool | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=50)
     provider: str | None = None
     model: str | None = None
     questions: list[QuestionSpec] = Field(min_length=1)
@@ -835,9 +889,28 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
             else:
                 assigned_tenant = body.tenant_id or "default"
 
+        # Inherit default settings from the assigned teacher's preferences when omitted.
+        t_prefs = get_teacher_preferences(store, assigned_teacher) if assigned_teacher else None
+
         # Only admins may assign a custom per-exam provider/model.
-        exam_provider = (body.provider or "").strip() or None if principal["role"] == "admin" else None
-        exam_model = (body.model or "").strip() or None if principal["role"] == "admin" else None
+        if principal["role"] == "admin":
+            exam_provider = (body.provider or "").strip() or (t_prefs.get("provider") if t_prefs else None)
+            exam_model = (body.model or "").strip() or (t_prefs.get("model") if t_prefs else None)
+        else:
+            exam_provider = t_prefs.get("provider") if t_prefs else None
+            exam_model = t_prefs.get("model") if t_prefs else None
+
+        exam_enabled = (
+            body.enabled
+            if body.enabled is not None
+            else (bool(t_prefs.get("enabled", True)) if t_prefs else True)
+        )
+        exam_batch_size = (
+            body.batch_size
+            if body.batch_size is not None
+            else (t_prefs.get("batch_size") if t_prefs else None)
+        )
+        exam_use_peak = body.use_peak_time  # None inherits teacher preference dynamically
 
         exam = ExamDefinition(
             exam_id=body.exam_id.strip(),
@@ -845,6 +918,9 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
             tenant_id=assigned_tenant,
             teacher_id=assigned_teacher,
             created_by_role=principal["role"],
+            enabled=exam_enabled,
+            use_peak_time=exam_use_peak,
+            batch_size=exam_batch_size,
             provider=exam_provider,
             model=exam_model,
             questions=body.questions,
@@ -996,6 +1072,196 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
             "model": new_model,
             "exam": saved,
         }
+
+    @router.put("/exams/{tenant_id}/{exam_id}/batch-size")
+    def update_exam_batch_size_route(
+        tenant_id: str,
+        exam_id: str,
+        body: SetExamBatchSizeRequest,
+        actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        existing = get_exam_definition(store, tenant_id, exam_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="exam not found")
+        before = {"batch_size": existing.batch_size}
+        try:
+            saved = set_exam_batch_size(store, tenant_id, exam_id, body.batch_size)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.append_audit_entry(
+            actor=actor,
+            action="exam.batch_size.update",
+            target_type="exam",
+            target_id=f"{tenant_id}/{exam_id}",
+            tenant_id=tenant_id,
+            before=before,
+            after={"batch_size": body.batch_size},
+        )
+        return {
+            "tenant_id": tenant_id,
+            "exam_id": exam_id,
+            "batch_size": body.batch_size,
+            "exam": saved,
+        }
+
+    @router.get("/batches/flagged")
+    def list_flagged_batches_route(
+        limit: int = Query(default=100, ge=1, le=500),
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        import json as _json
+        raw = (
+            store.get_system_state("incomplete_batches_log")
+            if hasattr(store, "get_system_state")
+            else None
+        )
+        items: list[dict[str, Any]] = []
+        if raw:
+            try:
+                parsed = _json.loads(raw)
+                if isinstance(parsed, list):
+                    items = parsed[-limit:]
+            except Exception:
+                items = []
+        return {"flagged_batches": items, "count": len(items)}
+
+    @router.post("/batches/flagged/clear")
+    def clear_flagged_batches_route(
+        actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        if hasattr(store, "set_system_state"):
+            store.set_system_state("incomplete_batches_log", "[]")
+        store.append_audit_entry(
+            actor=actor,
+            action="batches.flagged.clear",
+            target_type="system",
+            target_id="incomplete_batches_log",
+            tenant_id=None,
+            after={"cleared": True},
+        )
+        return {"cleared": True}
+
+    @router.get("/teachers/{teacher_id}/preferences")
+    def get_teacher_preferences_route(
+        teacher_id: str,
+        principal: dict[str, Any] = Depends(_require_admin_or_teacher),
+    ) -> dict[str, Any]:
+        if principal["role"] == "teacher" and principal["teacher_id"] != teacher_id:
+            raise HTTPException(status_code=403, detail="cannot read another teacher's preferences")
+        prefs = get_teacher_preferences(store, teacher_id)
+        if prefs is None:
+            raise HTTPException(status_code=404, detail="teacher not found")
+        return {"teacher_id": teacher_id, "preferences": prefs}
+
+    @router.put("/teachers/{teacher_id}/preferences")
+    def update_teacher_preferences_route(
+        teacher_id: str,
+        body: TeacherPreferencesRequest,
+        principal: dict[str, Any] = Depends(_require_admin_or_teacher),
+    ) -> dict[str, Any]:
+        if principal["role"] == "teacher" and principal["teacher_id"] != teacher_id:
+            raise HTTPException(status_code=403, detail="cannot update another teacher's preferences")
+        updates = body.model_dump(exclude_unset=True)
+        if principal["role"] != "admin":
+            updates.pop("provider", None)
+            updates.pop("model", None)
+        before = get_teacher_preferences(store, teacher_id)
+        if before is None:
+            raise HTTPException(status_code=404, detail="teacher not found")
+        try:
+            updated = set_teacher_preferences(store, teacher_id, updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.append_audit_entry(
+            actor=principal["actor"],
+            action="teacher.preferences.update",
+            target_type="teacher",
+            target_id=teacher_id,
+            tenant_id=updated["tenant_id"] if updated else None,
+            before=before,
+            after=updated["preferences"] if updated else None,
+        )
+        return {"teacher_id": teacher_id, "preferences": updated["preferences"], "teacher": updated}
+
+    @router.put("/exams/{tenant_id}/{exam_id}/settings")
+    def update_exam_settings_route(
+        tenant_id: str,
+        exam_id: str,
+        body: UpdateExamSettingsRequest,
+        principal: dict[str, Any] = Depends(_require_admin_or_teacher),
+    ) -> dict[str, Any]:
+        existing = get_exam_definition(store, tenant_id, exam_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="exam not found")
+        if principal["role"] == "teacher" and existing.teacher_id != principal["teacher_id"]:
+            raise HTTPException(status_code=403, detail="cannot update another teacher's exam")
+        updates = body.model_dump(exclude_unset=True)
+        if principal["role"] != "admin":
+            updates.pop("provider", None)
+            updates.pop("model", None)
+        before = resolve_exam_effective_settings(store, existing)
+        try:
+            saved = set_exam_settings(store, tenant_id, exam_id, updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated_def = get_exam_definition(store, tenant_id, exam_id)
+        effective = resolve_exam_effective_settings(store, updated_def) if updated_def else {}
+        store.append_audit_entry(
+            actor=principal["actor"],
+            action="exam.settings.update",
+            target_type="exam",
+            target_id=f"{tenant_id}/{exam_id}",
+            tenant_id=tenant_id,
+            before=before,
+            after=updates,
+        )
+        return {
+            "tenant_id": tenant_id,
+            "exam_id": exam_id,
+            "effective": effective,
+            "exam": saved,
+        }
+
+    @router.post("/exams/{tenant_id}/{exam_id}/toggle")
+    def toggle_exam_route(
+        tenant_id: str,
+        exam_id: str,
+        body: ToggleExamRequest,
+        principal: dict[str, Any] = Depends(_require_admin_or_teacher),
+    ) -> dict[str, Any]:
+        existing = get_exam_definition(store, tenant_id, exam_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="exam not found")
+        if principal["role"] == "teacher" and existing.teacher_id != principal["teacher_id"]:
+            raise HTTPException(status_code=403, detail="cannot toggle another teacher's exam")
+        if body.field == "enabled":
+            new_val = (not existing.enabled) if body.value is None else bool(body.value)
+        else:
+            current_eff = resolve_exam_effective_settings(store, existing)["use_peak_time"]
+            new_val = (not current_eff) if body.value is None else bool(body.value)
+        saved = set_exam_settings(store, tenant_id, exam_id, {body.field: new_val})
+        store.append_audit_entry(
+            actor=principal["actor"],
+            action=f"exam.toggle.{body.field}",
+            target_type="exam",
+            target_id=f"{tenant_id}/{exam_id}",
+            tenant_id=tenant_id,
+            after={body.field: new_val},
+        )
+        return {
+            "tenant_id": tenant_id,
+            "exam_id": exam_id,
+            "field": body.field,
+            "value": new_val,
+            "exam": saved,
+        }
+
+    @router.get("/peak-status")
+    def get_peak_status_route(
+        _principal: dict[str, Any] = Depends(_require_admin_or_teacher),
+    ) -> dict[str, Any]:
+        from ..peak import peak_status
+        return peak_status()
 
     @router.post("/exams/{tenant_id}/{exam_id}/shadow-compare")
     def run_shadow_compare_route(
@@ -1175,5 +1441,58 @@ def create_admin_router(store, *, admin_token: str | None) -> APIRouter:
         out = _tenant_public_dict(t)
         out["secret"] = new_secret
         return out
+
+    # ---- Concurrency Cap (max 2400) & Teacher Priority Split (admin-only) ----
+
+    @router.put("/teachers/{teacher_id}/priority")
+    def set_teacher_priority_route(
+        teacher_id: str,
+        payload: SetTeacherPriorityRequest,
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        from ..teachers import set_teacher_priority
+        try:
+            updated = set_teacher_priority(store, teacher_id, payload.priority)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="teacher not found")
+        store.append_audit_entry(
+            actor=_actor,
+            action="teacher.priority",
+            target_type="teacher",
+            target_id=teacher_id,
+            tenant_id=updated["tenant_id"],
+            after={"priority": updated["priority"]},
+        )
+        return {"teacher": updated}
+
+    @router.get("/concurrency")
+    def get_concurrency_route(_actor: str = Depends(_require_admin_token)) -> dict[str, Any]:
+        from ..concurrency import compute_live_allocation_plan
+        return compute_live_allocation_plan(store)
+
+    @router.put("/concurrency")
+    def update_concurrency_route(
+        payload: ConcurrencySettingsRequest,
+        _actor: str = Depends(_require_admin_token),
+    ) -> dict[str, Any]:
+        from ..concurrency import compute_live_allocation_plan, set_concurrency_settings
+        try:
+            cfg = set_concurrency_settings(
+                store,
+                max_total_concurrency=payload.max_total_concurrency,
+                mode=payload.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.append_audit_entry(
+            actor=_actor,
+            action="concurrency.update",
+            target_type="system",
+            target_id="concurrency_settings",
+            after=cfg,
+        )
+        return compute_live_allocation_plan(store)
 
     return router

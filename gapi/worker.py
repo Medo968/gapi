@@ -369,6 +369,12 @@ def run_once(
     pass_default_provider = dyn_provider or provider
     pass_default_model = dyn_model or model
 
+    from .peak import should_defer_for_peak
+    from .teachers import get_exam_definition, get_teacher_preferences
+
+    _exam_def_cache: dict[tuple[str, str], Any] = {}
+    _teacher_prefs_cache: dict[str, dict[str, Any] | None] = {}
+
     for qid in sorted(questions):
         question = questions[qid]
         q_tenant = getattr(question, "tenant_id", "default")
@@ -378,6 +384,31 @@ def run_once(
                 q_tenant, question.exam_id, qid,
             )
             continue
+        _ek = (q_tenant, question.exam_id)
+        if _ek not in _exam_def_cache:
+            _exam_def_cache[_ek] = get_exam_definition(store, q_tenant, question.exam_id)
+        exam_def = _exam_def_cache[_ek]
+        if exam_def is not None:
+            if not exam_def.enabled:
+                logger.info(
+                    "worker: exam %s/%s is disabled (enabled=False); skipping question %s",
+                    q_tenant, question.exam_id, qid,
+                )
+                continue
+            teacher_use_peak = True
+            if exam_def.teacher_id:
+                if exam_def.teacher_id not in _teacher_prefs_cache:
+                    _teacher_prefs_cache[exam_def.teacher_id] = get_teacher_preferences(store, exam_def.teacher_id)
+                t_prefs = _teacher_prefs_cache[exam_def.teacher_id]
+                if t_prefs is not None:
+                    teacher_use_peak = bool(t_prefs.get("use_peak_time", True))
+            defer_peak, resume_at = should_defer_for_peak(exam_def.use_peak_time, teacher_use_peak)
+            if defer_peak:
+                logger.info(
+                    "worker: exam %s/%s deferred until off-peak (%s UTC); keeping question %s batched/pending",
+                    q_tenant, question.exam_id, resume_at.isoformat() if resume_at else "later", qid,
+                )
+                continue
         eb = None
         if settings is not None and hasattr(store, "get_exam_box"):
             eb = store.get_exam_box(q_tenant, question.exam_id)

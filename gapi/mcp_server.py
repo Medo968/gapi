@@ -245,6 +245,121 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["teacher_id"],
         },
     },
+    # ---- Concurrency Cap (max 2400) & Teacher Priority Split ----
+    {
+        "name": "set_teacher_priority",
+        "description": "Set a teacher's editable priority index (-1 = exclusive highest, takes up to all 2400 slots first; otherwise 0..10000 where higher = graded first).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "teacher_id": {"type": "string"},
+                "priority": {"type": "integer"},
+            },
+            "required": ["teacher_id", "priority"],
+        },
+    },
+    {
+        "name": "get_concurrency_plan",
+        "description": "Get the global concurrency cap (max 2400), split mode (strict_priority or weighted), ranked teachers, and live slot allocations.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "set_concurrency_settings",
+        "description": "Update the global max total concurrency cap (1..2400 to prevent 429s) and/or split mode (strict_priority = finish top priority first, weighted = proportional).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_total_concurrency": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["strict_priority", "weighted"]},
+            },
+        },
+    },
+    # ---- Per-exam Batch Size & Incomplete Batch Flagging ----
+    {
+        "name": "set_exam_batch_size",
+        "description": "Set or clear the per-exam batch_size (1..50, or null to use worker default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string"},
+                "exam_id": {"type": "string"},
+                "batch_size": {"type": ["integer", "null"]},
+            },
+            "required": ["tenant_id", "exam_id"],
+        },
+    },
+    {
+        "name": "list_flagged_batches",
+        "description": "List incomplete/flagged batches where students sent into a batch did not match students returned (auto-requeued or flagged for review).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "clear_flagged_batches",
+        "description": "Clear the flagged incomplete batches log.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    # ---- Teacher Preferences, Exam Toggles & Peak-Time Scheduling ----
+    {
+        "name": "get_teacher_preferences",
+        "description": "Get default exam preferences saved for a teacher (batch_size, provider, model, use_peak_time, enabled).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"teacher_id": {"type": "string"}},
+            "required": ["teacher_id"],
+        },
+    },
+    {
+        "name": "set_teacher_preferences",
+        "description": "Update default exam preferences for a teacher so new exams inherit them automatically (use_peak_time=false defers grading until off-peak).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "teacher_id": {"type": "string"},
+                "batch_size": {"type": ["integer", "null"]},
+                "provider": {"type": ["string", "null"]},
+                "model": {"type": ["string", "null"]},
+                "use_peak_time": {"type": "boolean"},
+                "enabled": {"type": "boolean"},
+            },
+            "required": ["teacher_id"],
+        },
+    },
+    {
+        "name": "set_exam_settings",
+        "description": "Update per-exam settings (enabled, use_peak_time, batch_size, provider, model). Set use_peak_time=null to inherit teacher preference.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string"},
+                "exam_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "use_peak_time": {"type": ["boolean", "null"]},
+                "batch_size": {"type": ["integer", "null"]},
+                "provider": {"type": ["string", "null"]},
+                "model": {"type": ["string", "null"]},
+            },
+            "required": ["tenant_id", "exam_id"],
+        },
+    },
+    {
+        "name": "toggle_exam",
+        "description": "Quickly toggle an exam's enabled or use_peak_time switch (omit value to flip).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tenant_id": {"type": "string"},
+                "exam_id": {"type": "string"},
+                "field": {"type": "string", "enum": ["enabled", "use_peak_time"]},
+                "value": {"type": ["boolean", "null"]},
+            },
+            "required": ["tenant_id", "exam_id"],
+        },
+    },
+    {
+        "name": "get_peak_status",
+        "description": "Check whether it is currently DeepSeek peak or off-peak time (UTC) and when off-peak resumes.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
     # ---- Tenants & Webhooks ----
     {
         "name": "list_tenants",
@@ -500,6 +615,18 @@ def _build_api_request(name: str, args: dict[str, Any]) -> tuple[str, str, dict[
     if name == "delete_teacher":
         tid = urllib.parse.quote(args["teacher_id"], safe="")
         return "DELETE", f"/admin/teachers/{tid}", None
+    if name == "set_teacher_priority":
+        tid = urllib.parse.quote(args["teacher_id"], safe="")
+        return "PUT", f"/admin/teachers/{tid}/priority", {"priority": int(args["priority"])}
+    if name == "get_concurrency_plan":
+        return "GET", "/admin/concurrency", None
+    if name == "set_concurrency_settings":
+        body = {}
+        if args.get("max_total_concurrency") is not None:
+            body["max_total_concurrency"] = int(args["max_total_concurrency"])
+        if args.get("mode"):
+            body["mode"] = args["mode"]
+        return "PUT", "/admin/concurrency", body
     if name == "list_tenants":
         return "GET", "/admin/tenants", None
     if name == "create_tenant":
@@ -555,6 +682,35 @@ def _build_api_request(name: str, args: dict[str, Any]) -> tuple[str, str, dict[
             "model": args.get("model"),
         }
         return "PUT", f"/admin/exams/{t}/{e}/model", body
+    if name == "set_exam_batch_size":
+        t = urllib.parse.quote(args["tenant_id"], safe="")
+        e = urllib.parse.quote(args["exam_id"], safe="")
+        return "PUT", f"/admin/exams/{t}/{e}/batch-size", {"batch_size": args.get("batch_size")}
+    if name == "list_flagged_batches":
+        return "GET", f"/admin/batches/flagged{_qs(args, ('limit',))}", None
+    if name == "clear_flagged_batches":
+        return "POST", "/admin/batches/flagged/clear", None
+    if name == "get_teacher_preferences":
+        tid = urllib.parse.quote(args["teacher_id"], safe="")
+        return "GET", f"/admin/teachers/{tid}/preferences", None
+    if name == "set_teacher_preferences":
+        tid = urllib.parse.quote(args["teacher_id"], safe="")
+        body = {k: args[k] for k in ("batch_size", "provider", "model", "use_peak_time", "enabled") if k in args}
+        return "PUT", f"/admin/teachers/{tid}/preferences", body
+    if name == "set_exam_settings":
+        t = urllib.parse.quote(args["tenant_id"], safe="")
+        e = urllib.parse.quote(args["exam_id"], safe="")
+        body = {k: args[k] for k in ("enabled", "use_peak_time", "batch_size", "provider", "model") if k in args}
+        return "PUT", f"/admin/exams/{t}/{e}/settings", body
+    if name == "toggle_exam":
+        t = urllib.parse.quote(args["tenant_id"], safe="")
+        e = urllib.parse.quote(args["exam_id"], safe="")
+        body: dict[str, Any] = {"field": args.get("field", "enabled")}
+        if "value" in args and args["value"] is not None:
+            body["value"] = bool(args["value"])
+        return "POST", f"/admin/exams/{t}/{e}/toggle", body
+    if name == "get_peak_status":
+        return "GET", "/admin/peak-status", None
     if name == "run_shadow_compare":
         t = urllib.parse.quote(args["tenant_id"], safe="")
         e = urllib.parse.quote(args["exam_id"], safe="")
