@@ -518,6 +518,81 @@
       </div>
     </section>
 
+
+    <section class="card" id="schedulingSection">
+      <div class="section-head">
+        <div>
+          <h2>Teacher Preferences, Exam Toggles &amp; Peak-Time Scheduling</h2>
+          <div class="subtitle">Set default batch/peak/model preferences per teacher, toggle individual exams on/off, and inspect flagged incomplete batches.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span id="peakStatusBadge" class="badge">Checking peak?</span>
+          <button class="small secondary" id="refreshSchedulingBtn">Refresh</button>
+        </div>
+      </div>
+      <div id="peakStatusDetail" class="muted" style="font-size:12px;margin:4px 0 12px;"></div>
+      <div id="schedulingStatus" class="status"></div>
+
+      <h3 style="margin:12px 0 6px;font-size:14px;">Teacher Default Preferences</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Teacher</th>
+              <th>Default Batch (1?50)</th>
+              <th>Provider</th>
+              <th>Model</th>
+              <th>Use Peak Time</th>
+              <th>Default Enabled</th>
+              <th>Save</th>
+            </tr>
+          </thead>
+          <tbody id="teacherPrefsTableBody">
+            <tr><td colspan="7" class="muted">No teachers loaded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 style="margin:16px 0 6px;font-size:14px;">Exam Toggles &amp; Overrides</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Exam</th>
+              <th>Enabled</th>
+              <th>Peak Time Mode</th>
+              <th>Batch Size</th>
+              <th>Save</th>
+            </tr>
+          </thead>
+          <tbody id="examControlsTableBody">
+            <tr><td colspan="5" class="muted">No exams loaded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 6px;">
+        <h3 style="margin:0;font-size:14px;">Flagged Incomplete Batches</h3>
+        <button class="small secondary" id="clearFlaggedBtn">Clear Log</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Exam / Question</th>
+              <th>In / Out</th>
+              <th>Missing</th>
+              <th>Attempt</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="flaggedBatchesTableBody">
+            <tr><td colspan="5" class="muted">No flagged batches.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card" id="tenantsSection">
       <div class="section-head">
         <div>
@@ -782,6 +857,7 @@ if answer includes A : 1
 
       loadTenants();
       loadConcurrency();
+      loadScheduling();
       const [llm, stats, pause, qh, ph, tch] = await Promise.all([
         api("/admin/llm-settings"),
         api("/admin/token-stats"),
@@ -1686,7 +1762,179 @@ if answer includes A : 1
     }
   };
 
-  if ($("authToken").value.trim()) { loadAll(); loadTenants(); loadConcurrency(); }
+
+  // ---- Teacher Preferences, Exam Toggles, Peak Status & Flagged Batches ----
+  async function loadScheduling() {
+    try {
+      const peak = await api("/admin/peak-status");
+      const badge = $("peakStatusBadge");
+      if (badge) {
+        badge.className = peak.is_peak ? "badge warn" : "badge ok";
+        badge.textContent = peak.is_peak ? "PEAK TIME (Higher Cost)" : "OFF-PEAK (Lower Cost)";
+      }
+      if ($("peakStatusDetail")) {
+        $("peakStatusDetail").textContent = peak.is_peak
+          ? `Current UTC: ${peak.now_utc} ? Off-peak resumes at ${peak.next_off_peak_utc}`
+          : `Current UTC: ${peak.now_utc} ? Peak windows (Mon?Fri UTC): 01:00?04:00, 06:00?10:00`;
+      }
+    } catch (err) {
+      if ($("peakStatusBadge")) $("peakStatusBadge").textContent = "Peak status unavailable";
+    }
+
+    const ptbody = $("teacherPrefsTableBody");
+    if (ptbody) {
+      try {
+        const tRes = await api("/admin/teachers");
+        const teachers = tRes.teachers || [];
+        if (!teachers.length) {
+          ptbody.innerHTML = `<tr><td colspan="7" class="muted">No teachers yet.</td></tr>`;
+        } else {
+          ptbody.innerHTML = teachers.map((t) => {
+            const p = t.preferences || {};
+            const id = esc(t.teacher_id);
+            return `<tr>
+              <td><strong>${esc(t.name)}</strong><div class="muted mono">${id}</div></td>
+              <td><input type="number" min="1" max="50" id="tpref_bs_${id}" value="${p.batch_size ?? ""}" placeholder="default" style="width:76px;" /></td>
+              <td><input type="text" id="tpref_prov_${id}" value="${esc(p.provider || "")}" placeholder="default" style="width:120px;" /></td>
+              <td><input type="text" id="tpref_mod_${id}" value="${esc(p.model || "")}" placeholder="default" style="width:150px;" /></td>
+              <td><input type="checkbox" id="tpref_peak_${id}" ${p.use_peak_time !== false ? "checked" : ""} /></td>
+              <td><input type="checkbox" id="tpref_en_${id}" ${p.enabled !== false ? "checked" : ""} /></td>
+              <td><button class="small secondary" onclick="saveTeacherPrefs('${id}')">Save</button></td>
+            </tr>`;
+          }).join("");
+        }
+      } catch (err) {
+        ptbody.innerHTML = `<tr><td colspan="7" class="muted">Failed: ${esc(err.message)}</td></tr>`;
+      }
+    }
+
+    const etbody = $("examControlsTableBody");
+    if (etbody) {
+      try {
+        const eRes = await api("/admin/exams");
+        const exams = eRes.exams || [];
+        if (!exams.length) {
+          etbody.innerHTML = `<tr><td colspan="5" class="muted">No exams yet.</td></tr>`;
+        } else {
+          etbody.innerHTML = exams.map((ex) => {
+            const key = `${ex.tenant_id}__${ex.exam_id}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+            const modeVal = ex.use_peak_time === null || ex.use_peak_time === undefined ? "inherit" : (ex.use_peak_time ? "peak" : "offpeak");
+            return `<tr>
+              <td><strong>${esc(ex.title)}</strong><div class="muted mono">${esc(ex.tenant_id)}/${esc(ex.exam_id)}</div></td>
+              <td><button class="small ${ex.enabled !== false ? "" : "secondary"}" onclick="toggleExamEnabled('${esc(ex.tenant_id)}','${esc(ex.exam_id)}')">${ex.enabled !== false ? "ON" : "OFF"}</button></td>
+              <td>
+                <select id="ex_peak_${key}">
+                  <option value="inherit" ${modeVal === "inherit" ? "selected" : ""}>Inherit Teacher</option>
+                  <option value="peak" ${modeVal === "peak" ? "selected" : ""}>Use Peak (Fast)</option>
+                  <option value="offpeak" ${modeVal === "offpeak" ? "selected" : ""}>Wait Off-Peak (Cheap)</option>
+                </select>
+              </td>
+              <td><input type="number" min="1" max="50" id="ex_bs_${key}" value="${ex.batch_size ?? ""}" placeholder="default" style="width:76px;" /></td>
+              <td><button class="small secondary" onclick="saveExamControl('${esc(ex.tenant_id)}','${esc(ex.exam_id)}','${key}')">Save</button></td>
+            </tr>`;
+          }).join("");
+        }
+      } catch (err) {
+        etbody.innerHTML = `<tr><td colspan="5" class="muted">Failed: ${esc(err.message)}</td></tr>`;
+      }
+    }
+
+    const ftbody = $("flaggedBatchesTableBody");
+    if (ftbody) {
+      try {
+        const fRes = await api("/admin/batches/flagged?limit=50");
+        const items = fRes.flagged_batches || [];
+        if (!items.length) {
+          ftbody.innerHTML = `<tr><td colspan="5" class="muted">No flagged incomplete batches.</td></tr>`;
+        } else {
+          ftbody.innerHTML = items.slice().reverse().map((b) => `
+            <tr>
+              <td class="mono">${esc(b.exam_id || "-")}/${esc(b.question_id || "-")}</td>
+              <td>${Number(b.expected_count || 0)} / ${Number(b.received_count || 0)}</td>
+              <td class="mono">${esc((b.missing_indices || []).join(", ") || "-")}</td>
+              <td>${Number(b.attempt || 1)}</td>
+              <td><span class="badge ${b.action === "review" ? "warn" : ""}">${esc(b.action || "flagged")}</span></td>
+            </tr>`).join("");
+        }
+      } catch (err) {
+        ftbody.innerHTML = `<tr><td colspan="5" class="muted">Failed: ${esc(err.message)}</td></tr>`;
+      }
+    }
+  }
+
+  window.saveTeacherPrefs = async (teacherId) => {
+    try {
+      const bsRaw = $(`tpref_bs_${teacherId}`).value.trim();
+      const body = {
+        batch_size: bsRaw ? Number(bsRaw) : null,
+        provider: $(`tpref_prov_${teacherId}`).value.trim() || null,
+        model: $(`tpref_mod_${teacherId}`).value.trim() || null,
+        use_peak_time: $(`tpref_peak_${teacherId}`).checked,
+        enabled: $(`tpref_en_${teacherId}`).checked,
+      };
+      await api(`/admin/teachers/${encodeURIComponent(teacherId)}/preferences`, {
+        method: "PUT",
+        body: JSON.stringify(body),
+      });
+      $("schedulingStatus").className = "status ok";
+      $("schedulingStatus").textContent = `Saved preferences for ${teacherId}.`;
+      loadScheduling();
+    } catch (err) {
+      $("schedulingStatus").className = "status err";
+      $("schedulingStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  window.toggleExamEnabled = async (tenantId, examId) => {
+    try {
+      const res = await api(`/admin/exams/${encodeURIComponent(tenantId)}/${encodeURIComponent(examId)}/toggle`, {
+        method: "POST",
+        body: JSON.stringify({ field: "enabled" }),
+      });
+      $("schedulingStatus").className = "status ok";
+      $("schedulingStatus").textContent = `Exam ${tenantId}/${examId} toggled ${res.value ? "ON" : "OFF"}.`;
+      loadScheduling();
+    } catch (err) {
+      $("schedulingStatus").className = "status err";
+      $("schedulingStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  window.saveExamControl = async (tenantId, examId, key) => {
+    try {
+      const modeVal = $(`ex_peak_${key}`).value;
+      const bsRaw = $(`ex_bs_${key}`).value.trim();
+      const body = {
+        use_peak_time: modeVal === "inherit" ? null : (modeVal === "peak"),
+        batch_size: bsRaw ? Number(bsRaw) : null,
+      };
+      await api(`/admin/exams/${encodeURIComponent(tenantId)}/${encodeURIComponent(examId)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify(body),
+      });
+      $("schedulingStatus").className = "status ok";
+      $("schedulingStatus").textContent = `Saved settings for ${tenantId}/${examId}.`;
+      loadScheduling();
+    } catch (err) {
+      $("schedulingStatus").className = "status err";
+      $("schedulingStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("refreshSchedulingBtn")) $("refreshSchedulingBtn").onclick = () => loadScheduling();
+  if ($("clearFlaggedBtn")) $("clearFlaggedBtn").onclick = async () => {
+    try {
+      await api("/admin/batches/flagged/clear", { method: "POST" });
+      $("schedulingStatus").className = "status ok";
+      $("schedulingStatus").textContent = "Cleared flagged batches log.";
+      loadScheduling();
+    } catch (err) {
+      $("schedulingStatus").className = "status err";
+      $("schedulingStatus").textContent = `Error: ${err.message}`;
+    }
+  };
+
+  if ($("authToken").value.trim()) { loadAll(); loadTenants(); loadConcurrency(); loadScheduling(); }
 </script>
 </body>
 </html>

@@ -276,7 +276,7 @@ def run_once(
         if budget_eb is not None and budget_eb.daily_token_budget > 0 and hasattr(store, "get_exam_token_usage"):
             cap = budget_eb.daily_token_budget
             budget_check = lambda _t=q_tenant, _e=q.exam_id, _d=today, _c=cap: store.get_exam_token_usage(_t, _e, _d) >= _c
-        return Pipeline(
+        pipe = Pipeline(
             q, cli,
             model=q_model, provider=q_provider,
             cache=active_cache,
@@ -293,6 +293,22 @@ def run_once(
             usage_detail_hook=usage_detail_hook,
             budget_check=budget_check,
         )
+        if hasattr(store, "get_system_state") and hasattr(store, "set_system_state"):
+            def _persist_flagged_batch(entry: dict[str, Any], _store=store) -> None:
+                import json as _json
+                raw = _store.get_system_state("incomplete_batches_log")
+                items: list[dict[str, Any]] = []
+                if raw:
+                    try:
+                        parsed = _json.loads(raw)
+                        if isinstance(parsed, list):
+                            items = parsed
+                    except Exception:
+                        items = []
+                items.append(dict(entry))
+                _store.set_system_state("incomplete_batches_log", _json.dumps(items[-500:], ensure_ascii=False))
+            pipe.on_flagged_batch = _persist_flagged_batch
+        return pipe
 
     def _try_canary(q: Question, cli: LLMClient) -> bool:
         if pause_check is not None and pause_check():

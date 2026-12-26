@@ -35,7 +35,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "gapisp-control", "version": "2.0.0"}
+SERVER_INFO = {"name": "gapisp-control", "version": "2.1.0"}
 
 BASE_URL = os.environ.get("GAPI_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 ADMIN_TOKEN = os.environ.get("GAPI_ADMIN_TOKEN", "dev-admin")
@@ -291,7 +291,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "list_flagged_batches",
         "description": "List incomplete/flagged batches where students sent into a batch did not match students returned (auto-requeued or flagged for review).",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500}},
+        },
     },
     {
         "name": "clear_flagged_batches",
@@ -482,6 +485,9 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "teacher_id": {"type": "string"},
                 "tenant_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "use_peak_time": {"type": ["boolean", "null"]},
+                "batch_size": {"type": ["integer", "null"]},
                 "provider": {"type": "string"},
                 "model": {"type": "string"},
                 "questions": {"type": "array", "items": {"type": "object"}},
@@ -668,6 +674,9 @@ def _build_api_request(name: str, args: dict[str, Any]) -> tuple[str, str, dict[
         }
         for k in ("teacher_id", "tenant_id", "provider", "model"):
             if args.get(k):
+                payload[k] = args[k]
+        for k in ("enabled", "use_peak_time", "batch_size"):
+            if k in args:
                 payload[k] = args[k]
         return "POST", "/admin/exams", payload
     if name == "delete_exam":
