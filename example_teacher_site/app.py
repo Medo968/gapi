@@ -64,8 +64,8 @@ DEFAULT_QUESTIONS: list[dict[str, Any]] = [
 ]
 
 # In-memory demo storage (kept intentionally simple for the example site).
-_WEBHOOK_EVENTS: deque[dict[str, Any]] = deque(maxlen=200)
-_RECENT_SUBMISSIONS: deque[dict[str, Any]] = deque(maxlen=200)
+_WEBHOOK_EVENTS: deque[dict[str, Any]] = deque(maxlen=5000)
+_RECENT_SUBMISSIONS: deque[dict[str, Any]] = deque(maxlen=5000)
 
 
 def sign_gapi_request(
@@ -154,6 +154,14 @@ class ExamSubmitRequest(BaseModel):
 
 class ResultsLookupRequest(BaseModel):
     submission_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class SimulateRequest(BaseModel):
+    students: list[ExamSubmitRequest] = Field(min_length=1, max_length=5000)
+    chunk_size: int = Field(default=100, ge=1, le=500)
+
+
+SITE_MCP_TOKEN = os.environ.get("SITE_MCP_TOKEN", "").strip()
 
 
 app = FastAPI(title="Example Teacher Exam Site (GAPISP Side App)")
@@ -253,14 +261,180 @@ async def receive_webhook(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "received": event_entry["event"]})
 
 
+@app.post("/api/simulate")
+def simulate_students(payload: SimulateRequest) -> JSONResponse:
+    """Bulk-submit simulated students to GAPISP in HMAC-signed batches."""
+    t0 = time.perf_counter()
+    batch_tag = uuid.uuid4().hex[:8]
+    all_subs: list[dict[str, Any]] = []
+    student_records: list[dict[str, Any]] = []
+    for stu in payload.students:
+        sid = stu.student_id.strip()
+        sub_ids: list[str] = []
+        q_map: dict[str, str] = {}
+        for idx, item in enumerate(stu.answers, start=1):
+            sub_id = f"{sid}-{item.question_id}-{batch_tag}-{idx}"
+            sub_ids.append(sub_id)
+            q_map[sub_id] = item.question_id.strip()
+            all_subs.append({
+                "submission_id": sub_id,
+                "student_id": sid,
+                "question_id": item.question_id.strip(),
+                "answer": item.answer.strip(),
+            })
+        student_records.append({
+            "timestamp": int(time.time()),
+            "student_id": sid,
+            "student_name": stu.student_name.strip(),
+            "submission_ids": sub_ids,
+            "question_map": q_map,
+        })
+
+    chunks_sent = 0
+    chunks_ok = 0
+    accepted_answers = 0
+    errors: list[dict[str, Any]] = []
+    chunk_size = payload.chunk_size
+    for start in range(0, len(all_subs), chunk_size):
+        chunk = all_subs[start:start + chunk_size]
+        chunks_sent += 1
+        status_code, resp = _call_gapi("POST", "/v1/submissions", {"submissions": chunk})
+        if 200 <= status_code < 300:
+            chunks_ok += 1
+            accepted_answers += len(chunk)
+        else:
+            errors.append({"chunk": chunks_sent, "status": status_code, "detail": resp})
+
+    # Record students into _RECENT_SUBMISSIONS (cap at deque maxlen).
+    final_status = 200 if not errors else (207 if chunks_ok > 0 else 502)
+    for rec in student_records:
+        rec["gapi_status"] = 200 if not errors else final_status
+        rec["gapi_response"] = {"batch_tag": batch_tag, "chunks_ok": chunks_ok, "chunks_sent": chunks_sent}
+        _RECENT_SUBMISSIONS.appendleft(rec)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    sample_ids = [s["submission_id"] for s in all_subs[:20]]
+    return JSONResponse(
+        {
+            "ok": len(errors) == 0,
+            "batch_tag": batch_tag,
+            "students_submitted": len(payload.students),
+            "answers_total": len(all_subs),
+            "answers_accepted": accepted_answers,
+            "chunks_sent": chunks_sent,
+            "chunks_ok": chunks_ok,
+            "elapsed_ms": elapsed_ms,
+            "sample_submission_ids": sample_ids,
+            "errors": errors[:10],
+        },
+        status_code=final_status,
+    )
+
+
+@app.get("/api/summary")
+def simulation_summary() -> dict[str, Any]:
+    total_students = len(_RECENT_SUBMISSIONS)
+    total_answers = sum(len(r.get("submission_ids", [])) for r in _RECENT_SUBMISSIONS)
+    webhooks = list(_WEBHOOK_EVENTS)
+    completed_students: set[str] = set()
+    scores: list[float] = []
+    for ev in webhooks:
+        pl = ev.get("payload") or {}
+        if isinstance(pl, dict):
+            if pl.get("student_id"):
+                completed_students.add(str(pl["student_id"]))
+            total = pl.get("total_score")
+            if isinstance(total, (int, float)):
+                scores.append(float(total))
+    return {
+        "students_submitted": total_students,
+        "answers_submitted": total_answers,
+        "webhooks_received": len(webhooks),
+        "unique_students_completed": len(completed_students),
+        "avg_score": round(sum(scores) / len(scores), 4) if scores else None,
+        "min_score": round(min(scores), 4) if scores else None,
+        "max_score": round(max(scores), 4) if scores else None,
+    }
+
+
+@app.post("/api/clear")
+def clear_site_logs() -> dict[str, Any]:
+    _RECENT_SUBMISSIONS.clear()
+    _WEBHOOK_EVENTS.clear()
+    return {"cleared": True}
+
+
 @app.get("/api/webhooks")
-def list_webhooks() -> dict[str, Any]:
-    return {"events": list(_WEBHOOK_EVENTS)}
+def list_webhooks(limit: int = 200) -> dict[str, Any]:
+    n = max(1, min(limit, 5000))
+    items = list(_WEBHOOK_EVENTS)[:n]
+    return {"events": items, "total": len(_WEBHOOK_EVENTS)}
 
 
 @app.get("/api/submissions")
-def list_submissions() -> dict[str, Any]:
-    return {"submissions": list(_RECENT_SUBMISSIONS)}
+def list_submissions(limit: int = 200) -> dict[str, Any]:
+    n = max(1, min(limit, 5000))
+    items = list(_RECENT_SUBMISSIONS)[:n]
+    return {"submissions": items, "total": len(_RECENT_SUBMISSIONS)}
+
+
+@app.post("/mcp")
+async def mcp_http_endpoint(request: Request) -> JSONResponse:
+    """Remote HTTP MCP endpoint (JSON-RPC 2.0) for the teacher side site."""
+    if SITE_MCP_TOKEN:
+        auth = request.headers.get("authorization", "")
+        token = request.headers.get("x-site-token", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token or not hmac.compare_digest(token, SITE_MCP_TOKEN):
+            raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        msg = await request.json()
+    except Exception as exc:
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}, status_code=400)
+
+    import httpx
+    from .mcp_server import handle_rpc_request
+
+    async def _dispatch_async():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://site.local") as client:
+            def _sync_stub(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+                raise RuntimeError("use direct handler")
+            return _sync_stub
+
+    # Dispatch in-process using direct route functions (fast, no event-loop deadlock).
+    def _local_api_call(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        parsed = urllib.parse.urlparse(path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        p = parsed.path
+        if method == "GET" and p == "/api/config":
+            return get_config()
+        if method == "POST" and p == "/api/submit":
+            resp = submit_exam(ExamSubmitRequest.model_validate(body or {}))
+            return json.loads(resp.body.decode("utf-8"))
+        if method == "POST" and p == "/api/simulate":
+            resp = simulate_students(SimulateRequest.model_validate(body or {}))
+            return json.loads(resp.body.decode("utf-8"))
+        if method == "POST" and p == "/api/results":
+            resp = lookup_results(ResultsLookupRequest.model_validate(body or {}))
+            return json.loads(resp.body.decode("utf-8"))
+        if method == "GET" and p == "/api/submissions":
+            lim = int(qs.get("limit", ["200"])[0])
+            return list_submissions(limit=lim)
+        if method == "GET" and p == "/api/webhooks":
+            lim = int(qs.get("limit", ["200"])[0])
+            return list_webhooks(limit=lim)
+        if method == "GET" and p == "/api/summary":
+            return simulation_summary()
+        if method == "POST" and p == "/api/clear":
+            return clear_site_logs()
+        raise ValueError(f"Unsupported route: {method} {path}")
+
+    resp_obj = handle_rpc_request(msg, api_call=_local_api_call)
+    if resp_obj is None:
+        return JSONResponse({}, status_code=202)
+    return JSONResponse(resp_obj)
 
 
 if __name__ == "__main__":
